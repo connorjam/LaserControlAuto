@@ -19,6 +19,8 @@ maa，直接调函数、拿真实日志里的坐标当样例比对：
        （这条是用假 Context 数 run_recognition 调用次数来验的，不连软件也能跑）；
     ⑪ 扫描方向（2026-10-30）：四种方向写法、正/反序列严格倒序、CSV 方向标记，
        以及「先正后反」跑完第一段后真的会切到第二段、建第二份 CSV、组号回到 1。
+    ⑬ A 软件切换（2026-12-17）：LDPD1.94 的上下排布温控区 —— LD Temp. Setpoint
+       → 25.000 ℃ 输入框 → Set Temperature，用实测 OCR 框验证。
 """
 
 from __future__ import annotations
@@ -1047,6 +1049,86 @@ finally:
     import shutil as _shutil
 
     _shutil.rmtree(_BEGIN_TMP, ignore_errors=True)
+
+print()
+print("=" * 78)
+print("⑬ A 软件切换：LDPD1.94 的温控区是「标签在上 → 输入框居中 → 按钮在下」")
+print("=" * 78)
+
+# 下面这几个框是 2026-12-17 拿用户给的 LDPD1.94 界面截图，用 MaaFramework OCR
+# 在短边 720 的缩略图（1016x720）上实测得到的原始框（不改字）。
+ldpd_anchor = (32, 530, 133, 21)   # 'LD Temp. Setpoint'
+ldpd_button = (77, 595, 120, 18)   # 'Set Temperature'
+ldpd_value = (106, 562, 71, 18)    # '25.000 ℃'
+ldpd_hits = [
+    (ldpd_anchor, "LD Temp. Setpoint"),
+    ((30, 257, 68, 24), "LD Temp"),        # 上面状态栏的 'LD Temp' —— 不能抢着当锚点
+    ((33, 202, 126, 15), "Case Temperature"),
+    (ldpd_button, "Set Temperature"),
+    (ldpd_value, "25.000 ℃"),
+]
+
+check("'LD Temp. Setpoint' 17 个字，默认 anchor_max_chars=16 会把它滤掉（所以 LDPD case 要调到 32）",
+      len("LD Temp. Setpoint") > laser_sweep.DEFAULT_ANCHOR_MAX_CHARS
+      and laser_sweep._short_hits(
+          laser_sweep._match_text(ldpd_hits, ["LD Temp. Setpoint"]),
+          laser_sweep.DEFAULT_ANCHOR_MAX_CHARS,
+      ) == [])
+ldpd_anchors = laser_sweep._short_hits(
+    laser_sweep._match_text(ldpd_hits, ["LD Temp. Setpoint", "LD Temp Setpoint", "Temp. Setpoint"]), 32)
+check("32 字上限下只认到真正的 LD Temp. Setpoint（不认 'LD Temp' / 'Case Temperature'）",
+      len(ldpd_anchors) == 1 and ldpd_anchors[0][1] == "LD Temp. Setpoint", str(ldpd_anchors))
+ldpd_buttons = laser_sweep._short_hits(
+    laser_sweep._match_text(ldpd_hits, ["Set Temperature", "SetTemperature"]), 24)
+check("按钮只认到 Set Temperature", len(ldpd_buttons) == 1 and ldpd_buttons[0][1] == "Set Temperature")
+
+ldpd_box = laser_sweep._input_box_between(ldpd_anchor, ldpd_button, ldpd_hits)
+check("上下排布：夹到 25.000 ℃ 的输入框（不是按钮左侧那个负坐标）",
+      ldpd_box == ldpd_value, str(ldpd_box))
+ldpd_empty = laser_sweep._input_box_between(ldpd_anchor, ldpd_button, [])
+ldpd_empty_cy = ldpd_empty[1] + ldpd_empty[3] / 2
+check("上下排布：输入框里没认到数字时取「标签下 → 按钮上」的竖直中点",
+      ldpd_anchor[1] + ldpd_anchor[3] < ldpd_empty_cy < ldpd_button[1],
+      str(ldpd_empty))
+check("上下排布的空框没有负坐标、宽度足够点中",
+      ldpd_empty[0] >= 0 and ldpd_empty[1] >= 0 and ldpd_empty[2] >= 50, str(ldpd_empty))
+
+_ldpd_param = {
+    "anchor_text": ["LD Temp. Setpoint", "LD Temp Setpoint", "Temp. Setpoint"],
+    "target_text": ["Set Temperature", "SetTemperature"],
+    "return_box": "input",
+    "near_text": [],
+    "anchor_max_chars": 32,
+    "target_max_chars": 24,
+    "roi": [0, 0, 0, 0],
+    "ocr_node": "LaserSweepOcrSetting",
+    "use_cache": True,
+}
+laser_sweep._forget_controls()
+_ldpd_res = laser_sweep.LaserFindNearestSetting().analyze(
+    _FakeContext(ldpd_hits), _FakeArgv(_ldpd_param, _FakeImage(1016, 720))
+)
+check("LDPD1.94 整套定位：return_box=input 返回 25.000 ℃ 的输入框",
+      tuple(_ldpd_res.box) == ldpd_value, str(_ldpd_res.box))
+check("LDPD1.94 整套定位：锚点选的是 LD Temp. Setpoint",
+      (_ldpd_res.detail or {}).get("anchor") == "LD Temp. Setpoint",
+      str((_ldpd_res.detail or {}).get("anchor")))
+laser_sweep._forget_controls()
+
+# 1796x1272 原始截图（未缩放）的 OCR 会把开头的 LD 认成 ')'，只剩 ') Temp. Setpoint'；
+# 这时靠 anchor_text 里的 'Temp. Setpoint' 别名仍能命中（实测框）。
+ldpd_big_hits = [
+    ((87, 940, 204, 32), ") Temp. Setpoint"),
+    ((138, 1052, 209, 32), "Set Temperature"),
+    ((188, 993, 126, 32), "25.000 °℃"),
+]
+check("1796 原始截图 OCR 丢 LD 时仍靠 Temp. Setpoint 别名锚定",
+      len(laser_sweep._short_hits(
+          laser_sweep._match_text(ldpd_big_hits, ["LD Temp. Setpoint", "Temp. Setpoint"]), 32))
+      == 1)
+check("1796 原始截图同样夹到 25.000 ℃ 输入框",
+      laser_sweep._input_box_between((87, 940, 204, 32), (138, 1052, 209, 32), ldpd_big_hits)
+      == (188, 993, 126, 32))
 
 print()
 print("=" * 78)

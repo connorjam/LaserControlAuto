@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import time
 import types
@@ -304,6 +305,43 @@ mean7, info7 = ls._aggregate_samples([1000.0, 1002.0, 998.0], 3.0, 1.0)
 check("大数值时按百分比给的带宽更宽（2.0 的抖动不算误读）",
       info7["dropped"] == [], str(info7["dropped"]))
 
+# 2026-11-30 实机：同一 1 秒窗里 OCR 会成片地给 -5.550 / +5.540。
+# 旧实现按带符号中位数聚类，会把少数负号当离群值扔掉；现在必须按绝对值聚类，
+# 再由「上一组可信读数」的符号决定（有基准时不能只看多数票）。
+_mixed = [5.54] * 15 + [-5.53] * 6
+mean8, info8 = ls._aggregate_samples(_mixed, 3.0, 1.0, reference=-5.5, sign_tol=1.5)
+check("正负混读按绝对值聚成一簇，不再把负号当离群值丢弃",
+      info8["dropped"] == [], str(info8["dropped"]))
+check("混读窗口有负基准时统一判负",
+      mean8 is not None and mean8 < 0 and abs(mean8 - (-5.537142857)) < 0.01, f"{mean8}")
+check("符号统计留痕（负 6 / 正 15）",
+      info8["sign_negative"] == 6 and info8["sign_positive"] == 15, str(info8))
+
+# 反过来：真实 +2.0 dBm 的窗口里偶然出现 1 帧 -2.0，不能被 30 帧正读数带着翻负
+mean8b, info8b = ls._aggregate_samples([2.0] * 30 + [-2.0], 3.0, 1.0, reference=2.0, sign_tol=1.5)
+check("真实正读数不被单帧负号带偏（30 正 / 1 负 → +2.0）",
+      mean8b is not None and mean8b > 0 and abs(mean8b - 2.0) < 0.001, f"{mean8b}")
+
+# 整窗都丢了负号：靠上一组可信读数的符号归位
+mean9, info9 = ls._aggregate_samples([5.34, 5.41], 3.0, 1.0, reference=-5.49, sign_tol=1.5)
+check("整窗只有正号但基准为负且幅度接近 → 按负值记录",
+      mean9 is not None and mean9 < 0 and abs(mean9 + 5.375) < 0.001, f"{mean9}")
+
+# 全窗都是负号时，即使基准是正（之前被污染）也不能把它掰回正
+mean10, info10 = ls._aggregate_samples([-7.10, -7.20], 3.0, 1.0, reference=8.25, sign_tol=1.5)
+check("全窗负号是强证据，不被错误的正基准覆盖",
+      mean10 is not None and mean10 < 0 and abs(mean10 + 7.15) < 0.001, f"{mean10}")
+
+# 真实的 +2 dBm 附近不能因为基准是负就硬掰成负数（15°C 起始的干净场景）
+mean11, info11 = ls._aggregate_samples([2.00, 2.02, 1.98], 3.0, 1.0, reference=-5.5, sign_tol=1.5)
+check("真实正读数（+2.0）不被负基准误判",
+      mean11 is not None and mean11 > 0 and abs(mean11 - 2.0) < 0.01, f"{mean11}")
+
+# 接近 0 dBm 时不猜符号，保持读数原符号
+mean12, info12 = ls._aggregate_samples([0.30, 0.32], 3.0, 1.0, reference=-0.25, sign_tol=1.5)
+check("±1 dB 以内不猜符号（保持 +0.31）",
+      mean12 is not None and mean12 > 0 and abs(mean12 - 0.31) < 0.001, f"{mean12}")
+
 # 中位数不受离群值影响：这是选它的理由
 check("中位数不会被离群值带偏",
       ls._median([1.0, 2.0, 3.0, 1000.0]) == 2.5, str(ls._median([1.0, 2.0, 3.0, 1000.0])))
@@ -330,7 +368,9 @@ check("没缓存时返回 None", ls._value_box_cached((1440, 829), BASE_PARAM) i
 ls._remember_value_box((100, 200, 60, 20), {"layout": "below", "anchor": "Wavelength"},
                        (1440, 829), BASE_PARAM, fast=True)
 cached = ls._value_box_cached((1440, 829), BASE_PARAM)
-check("同配置同尺寸 → 缓存命中", cached is not None and cached["box"] == [100, 200, 60, 20], str(cached))
+# 2026-11-09：宽度 60 会给负号留不出空间，按右边界（160）向左扩到 126。
+check("同配置同尺寸 → 缓存命中（过窄框已按右边界补齐到安全宽度）",
+      cached is not None and cached["box"] == [34, 200, 126, 20], str(cached))
 
 check("截图尺寸变了 → 缓存作废", ls._value_box_cached((1280, 720), BASE_PARAM) is None)
 check("换了锚点词 → 缓存作废",
@@ -342,6 +382,72 @@ check("换了 roi → 缓存作废",
 
 ls._forget_value_box("测试")
 check("清空后缓存不再命中", ls._value_box_cached((1440, 829), BASE_PARAM) is None)
+
+# 2026-11-09：OCR 负号兼容 + 数值框安全宽度
+check("Unicode 负号归一化：'–7. 2!' → '-7.2!'",
+      ls._normalize_number_text("–7. 2!") == "-7.2!", repr(ls._normalize_number_text("–7. 2!")))
+check("111px 的窄框按右边界补齐到 126px（负号不再被裁）",
+      ls._widen_value_box([857, 84, 111, 24], {}) == [842, 84, 126, 24],
+      str(ls._widen_value_box([857, 84, 111, 24], {})))
+# 2026-11-30：当天 OCR 框是 [855,84,113,24]，锚点右边界 839。
+# 只按 118px 会从 850 起，负号只剩一条边；现在必须贴到锚点右侧 +2px。
+check("右侧布局按锚点右边界取框（855/113 → 841/127，完整包住负号）",
+      ls._widen_value_box(
+          [855, 84, 113, 24],
+          {},
+          (1323, 451),
+          {"layout": "right", "anchor_box": [748, 83, 91, 25]},
+      ) == [841, 84, 127, 24],
+      str(ls._widen_value_box(
+          [855, 84, 113, 24],
+          {},
+          (1323, 451),
+          {"layout": "right", "anchor_box": [748, 83, 91, 25]},
+      )))
+# 2026-11-10：左边紧贴“功率CH1”标签时，扩宽不得越过标签右边界
+check("扩宽受锚点右边界约束（不把 CH1 的 1 框进来）",
+      ls._widen_value_box(
+          [842, 84, 113, 24], {}, (1323, 451),
+          {"layout": "right", "anchor_box": [748, 83, 91, 25]}
+      ) == [841, 84, 114, 24],
+      str(ls._widen_value_box(
+          [842, 84, 113, 24], {}, (1323, 451),
+          {"layout": "right", "anchor_box": [748, 83, 91, 25]}
+      )))
+# 2026-11-30 审查：上下布局的锚点在数值上方，其右边界与数值左边界无关。
+# 不能拿它当左边界，否则会把框压成 1px 宽。
+check("上下布局不被锚点右边界压成 1px",
+      ls._widen_value_box(
+          [100, 200, 60, 20], {}, (1440, 829),
+          {"layout": "below", "anchor_box": [100, 160, 90, 25]}
+      ) == [34, 200, 126, 20],
+      str(ls._widen_value_box(
+          [100, 200, 60, 20], {}, (1440, 829),
+          {"layout": "below", "anchor_box": [100, 160, 90, 25]}
+      )))
+_pattern = re.compile(ls.DEFAULT_PATTERN)
+_m = ls._select_number("功率CH1-2.030dBm", _pattern)
+check("OCR 文本带标签时选中最后的 dBm 读数 -2.030",
+      _m is not None and _m.group() == "-2.030",
+      str(None if _m is None else _m.group()))
+check("只有标签「功率CH1」时不得把 1 当读数",
+      ls._select_number("功率CH1", _pattern) is None,
+      str(ls._select_number("功率CH1", _pattern)))
+_m = ls._select_number("功率CH12.030dBm", _pattern)
+check("标签 1 和读数粘连时能还原成 2.030（而不是 12.030）",
+      _m is not None and _m.group().strip() == "2.030",
+      str(None if _m is None else repr(_m.group())))
+_m = ls._select_number("功率CH10.219dBm", _pattern)
+check("标签 1 + 0.219 粘连时还原成 0.219（而不是 10.219）",
+      _m is not None and _m.group().strip() == "0.219",
+      str(None if _m is None else repr(_m.group())))
+_m = ls._select_number("功率CH1-0.050dBm", _pattern)
+check("负读数带标签时还原成 -0.050（而不是 1）",
+      _m is not None and _m.group().strip() == "-0.050",
+      str(None if _m is None else repr(_m.group())))
+check("left_pad=0 时不向左扩（避免带进标签）",
+      ls._pad_box((100, 200, 60, 20), 8, (1440, 829), left_pad=0) == [100, 192, 68, 36],
+      str(ls._pad_box((100, 200, 60, 20), 8, (1440, 829), left_pad=0)))
 
 
 # --------------------------------------------------------------------------- #
@@ -711,11 +817,11 @@ _leaked_mail = [k for k in _mail_fields if k in _start_ov]
 check("LaserSweepStart 覆盖块里没有邮件字段（邮件设置只在「邮件通知」任务里填）",
       _leaked_mail == [], str(_leaked_mail))
 
-# 主任务只挂三个扫描相关 option，不再出现邮件输入框。
+# 主任务挂「A软件选择」+ 三个扫描相关 option，不再出现邮件输入框。
 _scan_task = next(t for t in interface["task"] if t["name"] == "激光参数扫描")
 _scan_opts = _scan_task.get("option") or []
-check("扫描任务挂的是「扫描设置 / 读数校验 / 读数采样」",
-      _scan_opts == ["扫描设置", "读数校验", "读数采样"], str(_scan_opts))
+check("扫描任务挂的是「A软件选择 / 扫描设置 / 读数校验 / 读数采样」",
+      _scan_opts == ["A软件选择", "扫描设置", "读数校验", "读数采样"], str(_scan_opts))
 check("扫描任务没有「邮件设置」", "邮件设置" not in _scan_opts, str(_scan_opts))
 _scan_parent = interface["option"]["扫描设置"]
 _scan_case_options = next(
@@ -728,6 +834,74 @@ check("「扫描设置」是折叠分组（checkbox + 展开设置按钮）",
 check("「扫描方向」嵌在「扫描设置」里，且排在「扫描设置项」和「扫描输出项」之间（即结果文件夹名前）",
       _scan_case_options == ["扫描设置项", "扫描方向", "扫描输出项"],
       str(_scan_case_options))
+
+# ── A软件选择（2026-12-17 新增）：两套 A 软件各一套温控定位参数 ──────────────
+_a_opt = interface["option"].get("A软件选择") or {}
+_a_cases = _a_opt.get("cases") or []
+_a_names = [c.get("name") for c in _a_cases if isinstance(c, dict)]
+check("「A软件选择」是下拉框（select）", _a_opt.get("type") == "select", str(_a_opt.get("type")))
+check("A软件选择有两个选项：Low_Noise_Drive_Debugger_V2.13 / LDPD1.94",
+      _a_names == ["Low_Noise_Drive_Debugger_V2.13", "LDPD1.94"], str(_a_names))
+check("A软件选择默认旧软件（老用户升级后不跑偏）",
+      _a_opt.get("default_case") == "Low_Noise_Drive_Debugger_V2.13",
+      str(_a_opt.get("default_case")))
+_a_by_name = {c.get("name"): c for c in _a_cases if isinstance(c, dict)}
+_a_old_ov = (_a_by_name.get("Low_Noise_Drive_Debugger_V2.13") or {}).get("pipeline_override") or {}
+_a_new_ov = (_a_by_name.get("LDPD1.94") or {}).get("pipeline_override") or {}
+check("A软件选择的两个 case 都同时覆盖 FindTemperature 与 ClickSetting 两个识别节点",
+      all(set(ov) == {"LaserSweepFindTemperature", "LaserSweepClickSetting"}
+          for ov in (_a_old_ov, _a_new_ov)),
+      str([sorted(ov) for ov in (_a_old_ov, _a_new_ov)]))
+_a_old_find = ((_a_old_ov.get("LaserSweepFindTemperature") or {}).get("custom_recognition_param") or {})
+_a_old_click = ((_a_old_ov.get("LaserSweepClickSetting") or {}).get("custom_recognition_param") or {})
+_a_new_find = ((_a_new_ov.get("LaserSweepFindTemperature") or {}).get("custom_recognition_param") or {})
+_a_new_click = ((_a_new_ov.get("LaserSweepClickSetting") or {}).get("custom_recognition_param") or {})
+check("旧版 case 的识别参数与 pipeline 默认值完全一致（默认行为不变）",
+      _a_old_find == pipeline["LaserSweepFindTemperature"]["custom_recognition_param"]
+      and _a_old_click == pipeline["LaserSweepClickSetting"]["custom_recognition_param"],
+      "旧版覆盖块与 pipeline 默认不一致")
+_new_find_anchors = _a_new_find.get("anchor_text") or []
+_new_click_anchors = _a_new_click.get("anchor_text") or []
+if isinstance(_new_find_anchors, str):
+    _new_find_anchors = [_new_find_anchors]
+if isinstance(_new_click_anchors, str):
+    _new_click_anchors = [_new_click_anchors]
+check("LDPD1.94 的锚点是 LD Temp. Setpoint（两个识别节点一致）",
+      "LD Temp. Setpoint" in _new_find_anchors and "LD Temp. Setpoint" in _new_click_anchors,
+      f"{_new_find_anchors} / {_new_click_anchors}")
+check("LDPD1.94 的按钮是 Set Temperature",
+      "Set Temperature" in str(_a_new_find.get("target_text"))
+      and "Set Temperature" in str(_a_new_click.get("target_text")),
+      f"{_a_new_find.get('target_text')} / {_a_new_click.get('target_text')}")
+check("LDPD1.94 的 anchor_max_chars 放得下 17 字的 'LD Temp. Setpoint'（默认 16 会把它滤掉）",
+      int(_a_new_find.get("anchor_max_chars", 0)) >= len("LD Temp. Setpoint")
+      and int(_a_new_click.get("anchor_max_chars", 0)) >= len("LD Temp. Setpoint"),
+      f"{_a_new_find.get('anchor_max_chars')} / {_a_new_click.get('anchor_max_chars')}")
+check("LDPD1.94 的 FindTemperature 仍然 return_box=input（去找输入框）",
+      _a_new_find.get("return_box") == "input", str(_a_new_find.get("return_box")))
+check("A软件选择不碰 B 软件节点（LaserSweepReadValueB 不在覆盖里）",
+      "LaserSweepReadValueB" not in _a_old_ov and "LaserSweepReadValueB" not in _a_new_ov)
+_win_regex = interface["controller"][0]["win32"].get("window_regex", "")
+check("窗口匹配同时认得旧版和 LDPD 1.94 的窗口标题",
+      bool(re.search(_win_regex, "Low Noise Driver Debugger V2.13"))
+      and bool(re.search(_win_regex, "LDPD 1.94")), str(_win_regex))
+
+# ── 清空输入框改方向（2026-12-17）：LDPD1.94 的 "25.000 ℃" 单位在末尾，Backspace 删不动 ──
+_clear_to_start = pipeline.get("LaserSweepCaretToEnd") or {}
+_clear_field = pipeline.get("LaserSweepClearField") or {}
+check("清空输入框第一步用 Home（VK_HOME=36），不再用 VK_END=35",
+      _clear_to_start.get("action") == "ClickKey" and _clear_to_start.get("key") == 36,
+      str(_clear_to_start.get("key")))
+check("清空输入框第二步用 Delete（VK_DELETE=46），不再用 VK_BACK=8",
+      _clear_field.get("action") == "ClickKey" and _clear_field.get("key") == 46,
+      str(_clear_field.get("key")))
+check("清空链路仍完整：ClickValueBox→CaretToEnd→ClearField→TypeParam",
+      pipeline["LaserSweepClickValueBox"].get("next") == ["LaserSweepCaretToEnd"]
+      and _clear_to_start.get("next") == ["LaserSweepClearField"]
+      and _clear_field.get("next") == ["LaserSweepTypeParam"],
+      f"{pipeline['LaserSweepClickValueBox'].get('next')} / {_clear_to_start.get('next')} / {_clear_field.get('next')}")
+check("Delete 次数放得下 '25.000 ℃'（8 个字符）",
+      int(_clear_field.get("repeat", 0)) >= len("25.000 ℃"), str(_clear_field.get("repeat")))
 _check_parent = interface["option"]["读数校验"]
 check("「读数校验」是折叠分组（checkbox + 展开设置按钮）",
       _check_parent.get("type") == "checkbox"
@@ -905,6 +1079,8 @@ REGION_PARAM = {
     "sample_ocr_node": "LaserSweepOcrValueB",
     "sample_outlier_abs": 3.0,
     "sample_outlier_pct": 1,
+    # 2026-11-09：区域抓图默认关闭；这一节专门验证快路径，所以显式打开。
+    "use_region_grab": True,
 }
 
 _real_screencap = ls._screencap_window
@@ -935,6 +1111,11 @@ def fake_ocr(context, image, node, wanted, roi, only_rec):
             ((100, 420, 200, 20), "code=-1073807265, VISA Write in MY TSL-510_Initialize.vi"),
         ]
     jitter = (len(_ocr_rois) % 4) * 0.02
+    if w > 800 and h > 500:
+        # hint 重定位：整窗图 + roi（只识别）。真实 Maa OCR 的 box 是整图绝对
+        # 坐标，不随 pipeline roi 偏移 —— 这里固定返回整窗里的 (10,65)。
+        return [((10, 65, 100, 24), f"{-79.72 - jitter:.3f}dBm")]
+    # 小图（= 只渲了数值框那一块）→ 坐标从图内原点起算
     return [((10, 5, 100, 24), f"{-79.72 - jitter:.3f}dBm")]
 
 
@@ -1013,8 +1194,10 @@ try:
     #    这个用例里 fake_ocr 固定返回 (10,5,100,24)，hint=[0,60,570,504]，
     #    所以新框 = [10, 65, 100, 24] —— 断言这个，才是验证"用了实际位置"。
     _hint = ls._pad_box([200, 300, 130, 24], 240, (1440, 829))
-    _expect_box = [10 + _hint[0], 5 + _hint[1], 100, 24]
-    check("hint 命中后用 OCR 返回的实际位置，而不是沿用旧坐标",
+    # 2026-11-09：_remember_value_box 会按右边界把过窄的框扩到安全宽度。
+    # 这里 100px 宽、右边界 110，左侧已顶到 0，最终是 [0, 65, 110, 24]。
+    _expect_box = [0, 5 + _hint[1], 110, 24]
+    check("hint 命中后用 OCR 返回的实际位置（并按安全宽度补齐）",
           (d_hint.get("value_box") or [])[:4] == _expect_box,
           f"得到 {d_hint.get('value_box')}，期望 {_expect_box}")
 finally:

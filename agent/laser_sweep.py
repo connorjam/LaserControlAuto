@@ -75,7 +75,43 @@ except (AttributeError, ValueError):  # 极老的解释器 / 已被替换成非�
 DEFAULT_CSV_DIR = "./output"  # 相对 interface.json 所在目录
 DEFAULT_CSV_NAME = "laser_sweep_result.csv"
 DEFAULT_HEADER = ["序号", "设定参数", "B软件测量值", "时间", "备注"]
-DEFAULT_PATTERN = r"[-+]?\d+(?:\.\d+)?"
+# 2026-11-09：OCR 有时把负号识别成 Unicode 的 – / − / －（不是 ASCII 的 -）。
+# 原来只认 [-+]?，这些字符会被静默丢掉，-7.02 就变成 +7.02 —— 实测正好造成
+# 约 14 dB 的假跳变。正则放宽 + _normalize_number_text() 双重兜底。
+DEFAULT_PATTERN = r"[-+]?\s*\d+(?:\.\d+)?"
+
+# ── 数值框安全宽度（2026-11-09 / 2026-11-30 实机事故）──────────────────
+# OCR 返回的文本框有时**不包含开头的负号**：日志里同一个右对齐数值框出现过
+# [847,84,121,24]、[850,84,118,24]、[857,84,111,24] 三种，右边界全部是 968，
+# 只有左边界在变。111px 恰好比 121px 少一个负号的宽度；缓存这种框后，整段
+# 读数都会被读成正数。
+#
+# 2026-11-30 又踩了一次：当天数值框是 [855,84,113,24]，按 118px 扩到
+# [850,84,118,24] —— 仍然差 5px，负号只剩一条边露在裁剪框里。于是同一块
+# ROI 会成片地“有时认得出负号、有时认不出”（maafw.log 里连续 6 帧
+# -5.550dBm / 6 帧 5.540dBm 交替，且正数置信度 1.00、负数只有 0.94~0.95）。
+# 这说明 118px 只是“猜”的宽度，真正可靠的依据是锚点框的右边界：
+# 数值框从「锚点右边界 + 2px」开始，既能包住整个负号，又不会碰到标签。
+DEFAULT_VALUE_BOX_MIN_WIDTH = 126
+# 数值框向左补负号的额外宽度（只在「锚点右侧」布局用）：
+# OCR 的检测框经常从第一个数字开始，负号在框外；按当前框宽再向左多留 ~14px
+# 就足够容纳一个负号，同时受到锚点右边界约束，不会把「功率CH1」的 1 带进来。
+DEFAULT_VALUE_BOX_SIGN_PAD = 14
+# 是否允许「只渲染数值框」的截图快路径。2026-11-09 实机日志：1183 个采样窗口、
+# 40441 次尝试全部失败，裁剪出来的 134x40 图 OCR 结果是「管理 左操作 右操作」
+# —— 抓到的其实是窗口左上角菜单，不是数值框。PrintWindow 的区域渲染不可靠，
+# 默认关闭，改为整窗截图 + 数值框 ROI OCR（仍然比整屏 OCR 快得多）。
+DEFAULT_USE_REGION_GRAB = False
+
+# ── 读数守卫的符号保护（2026-11-09）──────────────────────────────────────
+# 参考值为负、当前为正且绝对值接近时，几乎一定是 OCR 丢负号，而不是设备真的
+# 从 -7 dBm 跳到 +7 dBm。默认 1.5 dB 内视为同一数值的符号翻转，自动修正。
+DEFAULT_SIGN_FLIP_TOL = 1.5
+# 绝对值小于 1 dB 时不拿基准去“猜”符号：±1 dB 内的符号对曲线几乎没影响，
+# 硬猜反而可能把真实的 +0.3 改成 -0.3。这个阈值只用于符号推断，不参与校验。
+MIN_SIGN_INFER_ABS = 1.0
+# 单次跳变超过这个幅度时，不允许“稳定但待核验的跳变”自动接受，直接按异常处理。
+DEFAULT_MAX_JUMP_ABS = 12.0
 
 # ── 输出目录结构（2026-10-16 主人要求）─────────────────────────────────────
 # 每个软件所在目录下固定有一个 output/ 总目录，每次扫描的结果各占一个子文件夹：
@@ -452,6 +488,10 @@ _state: dict[str, Any] = {
     "mail_done_count": 0,  # 「邮件通知」任务已发的完成通知封数
     "mail_result": {},  # 最近一次「邮件通知 / 邮件测试」的结果，界面上可查
     "last_note": "",  # 给 CSV / 摘要用的一句话说明（异常终止时写原因）
+    "sign_fixes": [],  # OCR 丢负号后自动修正的留痕（2026-11-09）
+    # 最近一次采样的符号投票（2026-11-30）：{"negative": n, "positive": m, ...}
+    # 守卫用它判断「本轮到底看没看见负号」，再决定该修正当前值还是修正旧基准。
+    "last_sign_evidence": {},
     "guard_param": {},  # UI 传进来的校验参数（begin 存一份，guard 当兜底）
     # 界面「邮件设置」的那一份（begin 存下来）。
     # 告警路径必须用它，不能用 Guard 自己的 param —— 后者没有 smtp_*。
@@ -1674,7 +1714,7 @@ def _input_box_between(
 ) -> tuple[int, int, int, int]:
     """用同一屏 OCR 到的真实框，夹出「标签」与「按钮」之间那个输入框的位置。
 
-    A 软件每一行都是 [标签] [输入框] [Setting 按钮] 的排法。
+    旧 A 软件每一行都是 [标签] [输入框] [Setting 按钮] 的排法。
     以前输入框位置是「标签中心 + 图像宽度 × 固定比例」算出来的，
     换台电脑窗口尺寸一变就偏了（2026-09-22 换机后点不到输入框）。
     现在改成实测算：
@@ -1685,6 +1725,14 @@ def _input_box_between(
 
     全程只用这一屏 OCR 出来的框，不依赖任何写死的像素或比例，
     窗口怎么缩放、DPI 怎么变都跟得上。
+
+    2026-12-17 新增上下排布（LDPD1.94 的温控区）：
+        [LD Temp. Setpoint]
+        [     25.000 ℃     ]
+        [  Set Temperature  ]
+    这时「标签右边界 ~ 按钮左边界」是空的（按钮在下一行），改为：
+        ① 在「标签下边缘 ~ 按钮上边缘」的竖直带里找带数字的短文本；
+        ② 没有文字就在这条带的中心取一个框。
     """
     ax, ay, aw, ah = anchor_box
     bx, by, bw, bh = button_box
@@ -1695,6 +1743,43 @@ def _input_box_between(
     band_bottom = max(ay + ah, by + bh) + 6
 
     if right <= left:
+        # ── 上下排布（LDPD1.94）────────────────────────────────────────
+        top = ay + ah
+        bottom = by
+        overlap_x = min(ax + aw, bx + bw) - max(ax, bx)
+        if bottom > top and overlap_x > 0:
+            inner: list[tuple[int, tuple[int, int, int, int], str]] = []
+            for box, text in hits:
+                cx, cy, cw, ch = box
+                center_y = cy + ch / 2.0
+                if center_y <= top or center_y >= bottom:
+                    continue  # 不在标签与按钮之间的竖直带里
+                hit_overlap_x = min(ax + aw, cx + cw) - max(ax, cx)
+                if hit_overlap_x <= 0 or hit_overlap_x < min(aw, cw) * 0.3:
+                    continue  # 不在同一列
+                if not re.search(r"\d", text):
+                    continue  # 输入框里应该是数字
+                inner.append((cw, box, text))
+
+            if inner:
+                inner.sort(key=lambda item: -item[0])
+                _, box, text = inner[0]
+                print(f"[laser_sweep]   上下排布：锚点与按钮之间命中 {text!r} @ {box}，按它定位输入框")
+                return box
+
+            center_x = (ax + aw / 2.0 + bx + bw / 2.0) / 2.0
+            center_y = (top + bottom) / 2.0
+            width = max(1, int(max(aw, bw)))
+            height = max(1, int(bottom - top))
+            box = (
+                int(round(center_x - width / 2.0)),
+                int(round(center_y - height / 2.0)),
+                width,
+                height,
+            )
+            print(f"[laser_sweep]   上下排布：标签下边界 {int(top)} ~ 按钮上边界 {int(bottom)} 之间没有文字，取中点作为输入框 {box}")
+            return box
+
         # 说明这一屏的「标签 / 按钮」不是左右排布（比如按钮跑到标签上面去了），
         # 夹逼法失效，退回按钮左侧一小块，至少还在同一行
         fallback = (int(bx - max(48, bw)), int(by), int(max(48, bw)), max(1, int(bh)))
@@ -1845,6 +1930,74 @@ def _digit_ratio(text: str) -> float:
     return sum(ch.isdigit() for ch in stripped) / len(stripped)
 
 
+# OCR 模型的负号可能是 ASCII hyphen、U+2212 minus、U+2013 en dash、全角横线等。
+# 2026-11-09 的 maafw.log 里就同时出现过 "-7.210dBm" 和 "–7. 2!" 两种写法。
+_MINUS_TRANSLATION = str.maketrans(
+    {
+        "−": "-",  # U+2212 MINUS SIGN
+        "–": "-",  # U+2013 EN DASH
+        "—": "-",  # U+2014 EM DASH
+        "－": "-",  # U+FF0D FULLWIDTH HYPHEN-MINUS
+        "﹣": "-",  # U+FE63 SMALL HYPHEN-MINUS
+        "‒": "-",  # U+2012 FIGURE DASH
+        "―": "-",  # U+2015 HORIZONTAL BAR
+    }
+)
+
+
+def _normalize_number_text(text: str) -> str:
+    """把 OCR 文本里的各种负号/空格写法归一成能走正则的形态。
+
+    除了 Unicode 负号，实机日志里还出现过 "–7. 2!"（小数点后有空格）、
+    "- 7.20"（负号后有空格）这类 OCR 断字。这里只做「数值内部」的清理，
+    不改动中文/字母内容 —— 锚点匹配仍然用原始文本。
+    """
+    value = str(text).translate(_MINUS_TRANSLATION)
+    value = re.sub(r"(?<=[-+])\s+", "", value)
+    value = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", value)
+    # 2026-11-10：OCR 可能把值框左边的「CH1」标签带进来，甚至和读数粘连成
+    # 「CH12.030」。注意这里只删「CH + 一个通道数字」，不能贪婪吃掉读数首位：
+    #   "功率CH1-2.030dBm" → "功率 -2.030dBm"
+    #   "功率CH12.030dBm"  → "功率 2.030dBm"
+    value = re.sub(r"(?i)CH\s*[0-9]", " ", value)
+    return value
+
+
+# 数值后面常见的单位。优先选带单位的那个，避免把「功率CH1」的 1 当读数。
+_VALUE_UNIT_TAIL = re.compile(r"^\s*(?:dBm|dB|mW|W)", re.IGNORECASE)
+
+
+def _select_number(text: str, pattern: "re.Pattern[str]") -> Optional["re.Match[str]"]:
+    """从一段 OCR 文本里选出真正的读数，而不是选中标签里的数字。
+
+    为什么不能简单用 pattern.search 取第一个：
+      2026-11-10 实机里数值框左边压到「功率CH1」的「1」，OCR 文本可能变成
+      `1-2.030dBm` 或 `12.030dBm`。前者取第一个会得到 1，后者甚至会把
+      标签 1 和读数 2.030 粘成 12.030。规则改成：
+        ① 跳过“数字前面紧挨着英文字母”的匹配（`CH1` 的 1 是典型）；
+        ② 优先选后面紧跟 dBm/dB/mW/W 的匹配；
+        ③ 同类匹配取最后一个（读数在标签右边）。
+    这样即使 OCR 多带了一点标签文字，也能把真正的 dBm 读数捞出来。
+    """
+    text = _normalize_number_text(text)
+    best_unit = None
+    best_any = None
+    for match in pattern.finditer(text):
+        # 找到数字本体的起点（跳过可选的符号/空格），检查它前面是不是字母。
+        pos = match.start()
+        while pos < match.end() and text[pos] in "+-−–－ \t":
+            pos += 1
+        if pos > 0:
+            prev = text[pos - 1]
+            if prev.isascii() and prev.isalpha():
+                continue
+        if _VALUE_UNIT_TAIL.match(text[match.end(): match.end() + 8]):
+            best_unit = match
+        else:
+            best_any = match
+    return best_unit or best_any
+
+
 def _choose_anchor_by_hint(
     anchors: list[tuple[tuple[int, int, int, int], str]],
     hints: list[tuple[tuple[int, int, int, int], str]],
@@ -1907,6 +2060,21 @@ def _append_row(measured: Optional[float], note: Optional[str] = None) -> bool:
                     continue
                 if int(item.get("index") or -1) == index + 1:
                     note_text = "跳变(自 %s)" % _fmt(float(item.get("from") or 0))
+                    break
+    if not note_text:
+        fixes = _state.get("sign_fixes")
+        if isinstance(fixes, list):
+            current_phase = int(_state.get("phase_index") or 0)
+            for item in reversed(fixes):
+                if not isinstance(item, dict):
+                    continue
+                if int(item.get("phase", current_phase) or 0) != current_phase:
+                    continue
+                if int(item.get("index") or -1) == index + 1:
+                    note_text = str(
+                        item.get("note")
+                        or ("负号修正(原 %s)" % _fmt(float(item.get("raw") or 0)))
+                    )
                     break
     if not note_text and measured is None:
         note_text = str(_state.get("last_note") or "读数失败")
@@ -2757,6 +2925,19 @@ def _resolve_guard_param(param: dict[str, Any]) -> dict[str, Any]:
         print(f"[laser_sweep] ⚠️ 连续异常次数至少为 1（收到 {param.get('retry_max')!r}），已按 1 处理")
         retry_max = 1
 
+    # ── 符号翻转保护参数（2026-11-09）─────────────────────────────────────
+    # sign_flip_tol：参考值为负、当前为正且 |绝对值差| 不超过它时，判为 OCR
+    #                丢负号并自动修正（默认 1.5 dB）。
+    # max_jump_abs： 单次跳变超过它时，绝不允许“稳定跳变”自动接受。
+    sign_flip_tol = _number(param.get("sign_flip_tol"), DEFAULT_SIGN_FLIP_TOL)
+    if sign_flip_tol < 0:
+        print(f"[laser_sweep] ⚠️ 负号修正容差不能为负（{param.get('sign_flip_tol')!r}），已按 0 处理")
+        sign_flip_tol = 0.0
+    max_jump_abs = _number(param.get("max_jump_abs"), DEFAULT_MAX_JUMP_ABS)
+    if max_jump_abs <= 0:
+        print(f"[laser_sweep] ⚠️ 最大跳变幅度必须为正（{param.get('max_jump_abs')!r}），已改用 {_fmt(DEFAULT_MAX_JUMP_ABS)}")
+        max_jump_abs = DEFAULT_MAX_JUMP_ABS
+
     timeout_sec = _number(param.get("timeout_sec"), DEFAULT_TIMEOUT_SEC)
     if timeout_sec <= 0:
         timeout_sec = DEFAULT_TIMEOUT_SEC
@@ -2802,6 +2983,9 @@ def _resolve_guard_param(param: dict[str, Any]) -> dict[str, Any]:
         "tolerance_pct": tolerance_pct,
         "retry_wait": retry_wait,
         "retry_max": retry_max,
+        # 2026-11-09：OCR 丢负号的自动修正容差 + 单次最大可接受跳变幅度
+        "sign_flip_tol": sign_flip_tol,
+        "max_jump_abs": max_jump_abs,
         "retry_node": _text("retry_node", DEFAULT_RETRY_NODE) or DEFAULT_RETRY_NODE,
         "record_node": _text("record_node", DEFAULT_RECORD_NODE) or DEFAULT_RECORD_NODE,
         "stop_node": _text("stop_node", DEFAULT_STOP_NODE) or DEFAULT_STOP_NODE,
@@ -3194,7 +3378,7 @@ def _configure_controller(context: Context) -> None:
     官方文档给的解法就是声明受管键（docs/zh_cn/2.4-控制方式说明.md「后台受管键守护」）：
         MaaControllerSetOption(ctrl, MaaCtrlOption_BackgroundManagedKeys, keycodes, ...)
 
-    ⚠️ 当前流水线已经改成**不依赖修饰键**的「End + Backspace」清空方案，
+    ⚠️ 当前流水线已经改成**不依赖修饰键**的「Home + Delete」清空方案，
     所以这里只是顺手设置：成功最好，失败（比如框架版本过旧没这个选项）也不影响流程。
     """
     try:
@@ -3995,9 +4179,11 @@ class LaserSweepBegin(CustomAction):
             #    第二次的完成通知会因为第一次留下的 1 直接被 notify_limit=1 挡掉，
             #    日志写「已达到上限，不再发送」—— 用户只看到"这次没收到邮件"。
             mail_done_count=0,
-            # 跳变留痕、采样失败计数同样属于"本次扫描"状态，必须一起清
+            # 跳变留痕、负号修正留痕、采样失败计数同样属于"本次扫描"状态，必须一起清
             # （sample_stats 在上面 value_box 那边已经重置过了，这里不重复）
             jumps=[],
+            sign_fixes=[],
+            last_sign_evidence={},
             sample_failures={},
             last_note="",  # 写进 CSV 备注/终止摘要的一句话
             run_start=time.monotonic(),  # 总耗时用单调时钟，不受系统改时间影响
@@ -4223,7 +4409,7 @@ class LaserFindNearestSetting(CustomRecognition):
         ocr_node = str(param.get("ocr_node") or "LaserSweepOcrSetting")
         roi = param.get("roi") or [0, 0, 0, 0]
         anchor_texts = _anchor_texts(param) or ["Temperature"]
-        target_text = str(param.get("target_text") or "Setting")
+        target_texts = _anchor_texts(param, "target_text") or ["Setting"]
         # 界面上有多个同名标签时的钦定方式（二选一）：
         #   near_text    —— 取「离这个词最近」的那个标签（推荐，换分辨率也不受影响）
         #   anchor_index —— 按「从上到下、从左到右」直接点第几个（0 = 第一个）
@@ -4245,7 +4431,7 @@ class LaserFindNearestSetting(CustomRecognition):
         # 把这次真正生效的定位配置打出来：万一流水线没换成新版，
         # 日志里一眼就能看出来（near_text 缺失 = pipeline 还是旧的）
         print(
-            f"[laser_sweep]   定位参数：anchor_text={anchor_texts!r} target_text={target_text!r} "
+            f"[laser_sweep]   定位参数：anchor_text={anchor_texts!r} target_text={target_texts!r} "
             f"return_box={return_box} near_text={near_texts!r} anchor_max_chars={anchor_max_chars}"
         )
 
@@ -4369,12 +4555,12 @@ class LaserFindNearestSetting(CustomRecognition):
         # 而且它离锚点的距离²=15493，比真按钮 (726,292) 的 44945 还近，
         # 于是「点 Setting」变成了「点那行提示」，最后落到 (228, 420)。
         target_max_chars = int(param.get("target_max_chars", DEFAULT_TARGET_MAX_CHARS))
-        candidates = _short_hits(_match_text(raw, [target_text]), target_max_chars, "按钮")
+        candidates = _short_hits(_match_text(raw, target_texts), target_max_chars, "按钮")
         if not candidates:
             return CustomRecognition.AnalyzeResult(
                 box=None,
                 detail={
-                    "error": f"找到了 {anchor_texts!r} 但没找到 {target_text!r}",
+                    "error": f"找到了 {anchor_texts!r} 但没找到 {target_texts!r}",
                     "ocr_texts": [t for _, t in raw],
                 },
             )
@@ -4485,11 +4671,16 @@ def _pad_box(
     box: Any,
     pad: int,
     size: Optional[tuple[int, int]],
+    left_pad: Optional[int] = None,
 ) -> Optional[list[int]]:
     """把单个框外扩 pad 像素并裁到图像范围内，返回 [x, y, w, h]。
 
     外扩是必须的：OCR 对「贴边」的文字识别率明显下降，数值框如果正好卡在
     字符边缘上，多认几次就会时不时漏一次。宁可多认一圈背景。
+
+    left_pad 单独给：2026-11-10 实机发现数值框左边紧挨着「功率CH1」标签，
+    左扩 8px 会把标签末尾的「1」带进 OCR，`1 + 2.030` 被粘成 `12.030`；
+    数值框读取时左边给 0，只让右/上/下留余量。
     """
     try:
         x, y, w, h = (int(v) for v in tuple(box)[:4])
@@ -4498,7 +4689,8 @@ def _pad_box(
     if w <= 0 or h <= 0:
         return None
 
-    x0, y0 = x - pad, y - pad
+    lp = pad if left_pad is None else max(0, int(left_pad))
+    x0, y0 = x - lp, y - pad
     x1, y1 = x + w + pad, y + h + pad
     if size:
         x0, y0 = max(0, x0), max(0, y0)
@@ -4522,6 +4714,8 @@ def _aggregate_samples(
     samples: list[float],
     abs_tol: float,
     pct_tol: float,
+    reference: Optional[float] = None,
+    sign_tol: Optional[float] = None,
 ) -> tuple[Optional[float], dict[str, Any]]:
     """把一秒里采到的多个值合成一个：圈出正常簇、剔掉明显误读，再取平均。
 
@@ -4530,7 +4724,7 @@ def _aggregate_samples(
         或 -7.9720（README 里有一整张误读形态表）。这种偏离动辄 10 以上，
         混进平均里会把整组的平均值拉歪到不可用 —— 平均值反而成了放大器。
     所以规则是（只用中位数，不拟合、不建模型）：
-        ① 取中位数 m；
+        ① 取**绝对值**的中位数 m（2026-11-30 起：先不看符号）；
         ② 允许带 = m ± max(abs_tol, |m| × pct_tol / 100)；
         ③ 带外的判为误读丢弃，带内的取**算术平均**；
         ④ 万一全被丢掉（样本少且离得远，例如 [0, 100]），退回全部样本的平均 ——
@@ -4538,29 +4732,88 @@ def _aggregate_samples(
            也不要在这里制造一个「读不到」。
     abs_tol / pct_tol 默认 3.0 / 1%，和读数守卫同量级：正常抖动 ±0.05 远远在带内，
     而「认错一位数字」那种 ±5 以上的偏离会被丢掉。
+
+    为什么按绝对值聚类（2026-11-30 实机）：
+        同一个 1 秒窗里，OCR 会成片地给出 `-5.550dBm` 和 `+5.540dBm` 两种读法，
+        幅度只差 0.01，只是负号有没有被认出来。旧实现按**带符号**的中位数聚类，
+        会把数量少的那种符号当成“离群误读”直接扔掉 —— 如果多数帧恰好丢了负号，
+        丢掉的反而就是唯一带负号的正确读数，平均值从此一路带着错误符号。
+        改成按绝对值聚类后，两种写法落进同一簇，再由下面的符号判定统一符号。
+
+    符号判定（按优先级）：
+        ① 正负混读：基准（上一组可信读数 / 首轮 seed）幅度对得上 → 按基准的符号；
+           没有可用基准时才按多数票。不能“只要有一帧负号就判负”——真实 +2 dBm
+           的窗口里偶发一帧 -2.0，会被 30 帧正确正读数跟着翻负。
+        ② 全是负号 → 判为负值。
+        ③ 全是正号且基准为负、幅度接近 → 判为负值（整个窗口都丢了负号的情况）。
+        ④ 其余情况保持正号。
+    reference 不传时退化为旧行为（只按样本自身符号），不影响既有调用方。
     """
     info: dict[str, Any] = {"count": len(samples)}
     if not samples:
         return None, info
 
-    median = _median(samples)
-    band = max(max(0.0, abs_tol), abs(median) * max(0.0, pct_tol) / 100.0)
-    kept = [v for v in samples if abs(v - median) <= band]
-    dropped = [v for v in samples if abs(v - median) > band]
+    values = [float(v) for v in samples]
+    magnitudes = [abs(v) for v in values]
+    median_abs = _median(magnitudes)
+    band = max(max(0.0, abs_tol), median_abs * max(0.0, pct_tol) / 100.0)
+    kept = [v for v in values if abs(abs(v) - median_abs) <= band]
+    dropped = [v for v in values if abs(abs(v) - median_abs) > band]
     if not kept:
-        kept = list(samples)
+        kept = list(values)
         dropped = []
+        median_abs = _median([abs(v) for v in kept])
 
-    mean = sum(kept) / len(kept)
+    negatives = [v for v in kept if v < 0]
+    positives = [v for v in kept if v > 0]
+    tol = DEFAULT_SIGN_FLIP_TOL if sign_tol is None else max(0.0, float(sign_tol))
+    ref: Optional[float] = None
+    if reference is not None:
+        try:
+            ref = float(reference)
+        except (TypeError, ValueError):
+            ref = None
+    ref_close = (
+        ref is not None
+        and median_abs >= MIN_SIGN_INFER_ABS
+        and abs(abs(ref) - median_abs) <= tol
+    )
+
+    sign = 1.0
+    sign_source = "全为正"
+    if negatives and positives:
+        # 2026-11-30 修正：不能“有一帧负号就判负”——真实 +2 dBm 的窗口里
+        # 偶发一帧 -2.0 就会被 30 帧正读数跟着翻负。先看基准的符号：
+        # 基准幅度对得上就按基准（它代表上一组可信读数）；没有基准才按多数票。
+        if ref_close and ref is not None:
+            sign = -1.0 if ref < 0 else 1.0
+            sign_source = f"混读按基准 {_fmt(ref)}"
+        else:
+            sign = -1.0 if len(negatives) > len(positives) else 1.0
+            sign_source = "混读按多数"
+    elif negatives:
+        sign = -1.0
+        sign_source = "全为负"
+    elif ref_close and ref is not None and ref < 0:
+        sign = -1.0
+        sign_source = f"按基准 {_fmt(ref)} 判负"
+
+    normalized = [sign * abs(v) for v in kept]
+    mean = sum(normalized) / len(normalized)
     info.update(
-        median=median,
+        median=median_abs,
         kept=len(kept),
         dropped=dropped,
         band=band,
         mean=mean,
-        minimum=min(kept),
-        maximum=max(kept),
-        span=max(kept) - min(kept),
+        minimum=min(normalized),
+        maximum=max(normalized),
+        span=max(normalized) - min(normalized),
+        sign=sign,
+        sign_negative=len(negatives),
+        sign_positive=len(positives),
+        sign_source=sign_source,
+        sign_reference=reference,
     )
     return mean, info
 
@@ -4579,6 +4832,8 @@ def _value_box_signature(param: dict[str, Any]) -> str:
             ",".join(_anchor_texts(param)),
             str(param.get("roi") or ""),
             str(param.get("prefer") or "auto"),
+            str(param.get("value_box_min_width") or ""),
+            str(param.get("value_box_sign_pad") or ""),
         ]
     )
 
@@ -4635,6 +4890,76 @@ def _is_narrow_box(box: Any, size: Optional[tuple[int, int]]) -> bool:
     return (bw * bh) / screen < 0.45
 
 
+def _widen_value_box(
+    box: Any,
+    param: dict[str, Any],
+    size: Optional[tuple[int, int]] = None,
+    detail: Optional[dict[str, Any]] = None,
+) -> list[int]:
+    """按右边界锚定，把过窄的数值框向左扩到安全宽度。
+
+    2026-11-09 实机事故：同一个右对齐数值框，OCR 返回过三种 bbox：
+        [847, 84, 121, 24]、[850, 84, 118, 24]、[857, 84, 111, 24]
+    右边界全部是 968，只有左边界变化；111px 恰好比 121px 少一个负号的宽度。
+    缓存 111px 的框后，每个点都从「6」开始 OCR，-7.02 被读成 +7.02。
+
+    2026-11-10 实机事故：如果只按“右边界 - 118”扩，会把左边紧贴的
+    「功率CH1」末尾的「1」也框进来，OCR 读到 `1 + 2.030` 变成 `12.030`；
+    读数变负后更糟，只认到标签里的 `1`。所以左边界还必须受锚点框右边界
+    约束 —— 最多到“锚点右边界 + 2px”，绝不越过标签。
+
+    2026-11-30 实机事故：118px 是猜出来的宽度，实际那次 OCR 框是
+    [855,84,113,24]，扩到 118 仍从 850 起，负号只剩一条边露在框里，
+    同一块 ROI 会成片地“有时认得出负号、有时认不出”。现在改成：
+      · 右侧布局：在 OCR 框宽度上再向左留 value_box_sign_pad（默认 14px）；
+      · 同时保底不小于 value_box_min_width（默认 126px）；
+      · 最后用「锚点右边界 + 2px」兜住，三者取最右值。
+    """
+    try:
+        x, y, w, h = (int(v) for v in tuple(box)[:4])
+    except (TypeError, ValueError):
+        return [int(v) for v in tuple(box)[:4]]
+    if w <= 0 or h <= 0:
+        return [x, y, w, h]
+
+    min_width = int(_number(param.get("value_box_min_width"), DEFAULT_VALUE_BOX_MIN_WIDTH))
+    sign_pad = int(_number(param.get("value_box_sign_pad"), DEFAULT_VALUE_BOX_SIGN_PAD))
+    right = x + w
+    layout = str((detail or {}).get("layout") or "").lower()
+
+    # ① 保底宽度：过窄的框按右边界向左扩到安全宽度。
+    new_x = x
+    if min_width > 0 and w < min_width:
+        new_x = max(0, right - min_width)
+
+    # ② 右侧布局再额外留一个负号的位置（宽度取「当前宽 + sign_pad」，
+    #    但不少于 min_width）。这一步不依赖 OCR 有没有把负号算进 bbox。
+    if layout == "right" and sign_pad > 0:
+        new_x = min(new_x, max(0, right - max(min_width, w + sign_pad)))
+
+    # ③ 锚点框右边界是“标签文字到哪儿结束”的硬证据，不能越过它。
+    #    这条只适用于「锚点右侧」布局：上下布局时锚点在数值上方，
+    #    它的右边界跟数值左边界没有关系（2026-11-30 审查发现：
+    #    below 布局按锚点右边界会算出 1px 宽的空框）。
+    anchor_box = (detail or {}).get("anchor_box")
+    if layout == "right" and isinstance(anchor_box, (list, tuple)) and len(anchor_box) >= 4:
+        try:
+            anchor_right = int(anchor_box[0]) + int(anchor_box[2])
+            new_x = max(new_x, anchor_right + 2)
+        except (TypeError, ValueError):
+            pass
+    if size:
+        new_x = min(new_x, max(0, int(size[0]) - 1))
+    new_x = min(new_x, right - 1)
+    new_w = max(1, right - new_x)
+    if new_w != w or new_x != x:
+        print(
+            f"[laser_sweep]   数值框 {[x, y, w, h]} → {[new_x, y, new_w, h]}"
+            f"（按右边界补齐负号宽度，且不越过锚点右边界 {anchor_box!r}）"
+        )
+    return [new_x, y, new_w, h]
+
+
 def _remember_value_box(
     box: Any,
     detail: dict[str, Any],
@@ -4646,12 +4971,15 @@ def _remember_value_box(
 
     fast 省略时按框的大小自动判断（见 _is_narrow_box）。
     """
+    safe_box = _widen_value_box(box, param, size, detail)
     if fast is None:
-        fast = _is_narrow_box(box, size)
+        fast = _is_narrow_box(safe_box, size)
     info = {
-        "box": [int(v) for v in tuple(box)[:4]],
+        "box": safe_box,
         "layout": str(detail.get("layout") or ""),
         "anchor": str(detail.get("anchor") or ""),
+        # 记住锚点框，后续若数值框再次需要扩宽时还能用它挡住标签文字
+        "anchor_box": list(detail.get("anchor_box") or []),
         "size": tuple(size) if size else None,
         "signature": _value_box_signature(param),
         # fast=False 表示「这个框几乎就是整屏」（OCR 把整屏当成一段文字返回），
@@ -4721,7 +5049,9 @@ def _read_region(
         # 也不做 only_rec=False 的兜底重试 —— 先按最省的路径认，认不到交给上层统计。
         roi = [0, 0, int(size[0]), int(size[1])] if size else None
     else:
-        roi = _pad_box(region, pad, size)
+        # 左边不额外扩：数值框左边通常紧贴「功率CH1」标签，左扩 8px 会把
+        # 标签末尾的「1」带进来，和读数粘成 12.030 / 10.2，甚至只剩一个 1。
+        roi = _pad_box(region, pad, size, left_pad=0)
     if roi is None:
         return None, {"error": f"识别区域不合法: {region!r}"}
 
@@ -4742,11 +5072,17 @@ def _read_region(
     best: Optional[tuple[tuple[int, float], tuple, str, float]] = None
     texts: list[str] = []
     for hit_box, text in hits:
-        texts.append(str(text))
-        match = pattern.search(str(text))
+        raw_text = str(text)
+        texts.append(raw_text)
+        # 2026-11-09：先归一化 Unicode 负号和 OCR 断字，再走正则。
+        # 否则 OCR 输出 "–7.02"（en dash）时，[:-+]? 匹配不到符号，
+        # 会把 -7.02 当成 +7.02 —— 这正是这次功率假跳变的直接原因之一。
+        # 2026-11-10：改用 _select_number，避免选中「功率CH1」里的 1。
+        normalized = _normalize_number_text(raw_text)
+        match = _select_number(normalized, pattern)
         if match is None:
             continue
-        stripped = str(text).strip()
+        stripped = normalized.strip()
         if len(stripped) > value_max_chars or _digit_ratio(stripped) < min_digit_ratio:
             continue
         value = float(match.group())
@@ -4810,14 +5146,18 @@ def _read_full_screen(
     candidates: list[tuple[tuple, str, float]] = []
     skipped: list[str] = []
     for box, text in hits:
-        match = pattern.search(text)
+        raw_text = str(text)
+        # 同 _read_region：先归一化 Unicode 负号，再解析数值；
+        # 并优先取带 dBm 单位的最后一个数，避免把「功率CH1」的 1 当读数。
+        normalized = _normalize_number_text(raw_text)
+        match = _select_number(normalized, pattern)
         if match is None:
             continue
-        stripped = text.strip()
+        stripped = normalized.strip()
         if len(stripped) > value_max_chars or _digit_ratio(stripped) < min_digit_ratio:
             skipped.append(stripped)
             continue
-        candidates.append((box, text, float(match.group())))
+        candidates.append((box, raw_text, float(match.group())))
 
     if skipped:
         print(
@@ -5179,15 +5519,25 @@ class LaserReadValueB(CustomRecognition):
                     #
                     #    正确做法：把 OCR 实际返回的框（one.box，图内坐标）换算回
                     #    客户区坐标，作为新的数值框 —— 这才是"它在哪"的证据。
+                    #
+                    # 2026-11-30：这条捷径拿到的 one_detail 只有 roi/only_rec，
+                    # 没有锚点框；直接重新缓存会把负号又裁掉。把上次缓存里的
+                    # anchor_box/layout 带过来，再走一遍 _widen_value_box。
+                    merged_detail = dict(one_detail)
+                    # hint 的 ROI 是重定位用的临时坐标，不该留进最终诊断信息
+                    merged_detail.pop("roi", None)
+                    if isinstance(stale, dict):
+                        if stale.get("anchor_box"):
+                            merged_detail.setdefault("anchor_box", list(stale["anchor_box"]))
+                        if stale.get("layout"):
+                            merged_detail.setdefault("layout", stale["layout"])
                     hit_box = tuple(int(v) for v in one.box[:4]) if one.box else None
                     if hit_box and hit_box[2] > 0 and hit_box[3] > 0:
-                        # one.box 是相对图内原点（= hint 左上角）的坐标，平移回去
-                        new_box = [
-                            hit_box[0] + hint[0],
-                            hit_box[1] + hint[1],
-                            hit_box[2],
-                            hit_box[3],
-                        ]
+                        # one.box 是**整窗图里的绝对坐标**（Maa 的 OCR 结果框
+                        # 不随 pipeline 的 roi 偏移），直接用，不能再加 hint 原点。
+                        # 2026-11-30 审查发现：旧代码在这里又加了一次 hint[0]/[1]，
+                        # 窗口尺寸变化触发 hint 重定位时会把数值框整体推偏。
+                        new_box = [hit_box[0], hit_box[1], hit_box[2], hit_box[3]]
                         print(
                             f"[laser_sweep]   ✓ 小区域里认到了 {one.text!r}，"
                             f"新数值框 {new_box}（不必整屏 OCR）"
@@ -5206,7 +5556,7 @@ class LaserReadValueB(CustomRecognition):
                             label=one.label,
                             layout=one.layout,
                         ),
-                        {**one_detail, "hinted": True, "value_box": new_box},
+                        {**merged_detail, "hinted": True, "value_box": new_box},
                     )
 
                 # ② 小区域里也认不到，才退回整屏（只在真的变了布局时才付这 5.5 秒）
@@ -5255,20 +5605,6 @@ class LaserReadValueB(CustomRecognition):
             slow_sec = DEFAULT_SAMPLE_SLOW_SEC
 
         # ── ① 先读一次：数值框缓存命中就只认那一小块，否则定位 ──────────────
-        box_info = _value_box_cached(size, param) if want_sample else None
-        reading: Optional[_Reading] = None
-        detail: dict[str, Any] = {}
-
-        if box_info is not None:
-            reading, detail = _read_region(context, param, image, box_info["box"])
-            if reading is not None:
-                detail["value_box"] = list(box_info["box"])
-            else:
-                print("[laser_sweep]   数值框缓存这次没认到数字，丢掉缓存重新整屏定位")
-                _forget_value_box("数值框里没认到数字")
-                box_info = None
-
-        # ── ① 先读一次：数值框缓存命中就只认那一小块，否则定位 ──────────────
         # 定位分两档，贵的那个尽量不碰：
         #   · 有"上次的框"（缓存因尺寸/配置变化作废）→ 先用它外扩一圈的小区域试一次
         #     （hint_roi_pad，默认 240px）。窗口没动的话控件还在老位置附近，
@@ -5301,6 +5637,13 @@ class LaserReadValueB(CustomRecognition):
         # ── ② 不采样：老行为，读到什么记什么 ────────────────────────────────
         if not want_sample or window_sec <= 0:
             _remember_measured(reading.value)
+            _state["last_sign_evidence"] = {
+                "negative": 1 if reading.value < 0 else 0,
+                "positive": 1 if reading.value > 0 else 0,
+                "sign": -1 if reading.value < 0 else 1,
+                "source": "单点读数",
+                "reference": reading.value,
+            }
             print(f"[laser_sweep]   B 软件读数 = {_fmt(reading.value)}（未开启 1 秒多点采样）")
             detail.update(mode="ocr", measured=reading.value, samples=[reading.value])
             return CustomRecognition.AnalyzeResult(box=reading.box, detail=detail)
@@ -5313,7 +5656,17 @@ class LaserReadValueB(CustomRecognition):
         # ⚠️ can_region_grab 是硬前提：capture 不能真按 region 裁剪时，
         #    "fast" 就无从谈起 —— 它只会返回整屏图，被当成小图去认就会读错位置。
         #    2026-10-27 审查实测：那个分支读到屏幕上别处的 23.5。
-        fast = bool(box_info and box_info.get("fast")) and bool(can_region_grab)
+        #
+        # ⚠️⚠️ 2026-11-09 实机：PrintWindow 的区域渲染在「光器件耦合系统」窗口上
+        #    根本不吃 SetViewportOrgEx —— 134x40 的裁剪图 OCR 出来是「管理 左操作
+        #    右操作」（窗口左上角菜单），1183 个采样窗口 0 次成功。所以默认关掉
+        #    区域抓图，走「整窗截图 + 数值框 ROI OCR」；实测仍然比整屏 OCR 快得多。
+        use_region_grab = _flag(param.get("use_region_grab"), DEFAULT_USE_REGION_GRAB)
+        fast = (
+            bool(box_info and box_info.get("fast"))
+            and bool(can_region_grab)
+            and use_region_grab
+        )
         box = list(box_info["box"]) if box_info else None
 
         # 数值框外扩一圈再抓：和 OCR 用的 ROI 保持一致，免得"抓图不含外扩、
@@ -5344,11 +5697,18 @@ class LaserReadValueB(CustomRecognition):
                     _note_sample_failure(str(diag.get("error") or "未知原因"))
                 return None if one is None else one.value
 
-            # 慢路径：整屏抓图 + 整屏 OCR（没配 window_regex，或框大到等于整屏）
+            # 慢路径：整窗抓图 + 数值框 ROI OCR。
+            # ⚠️ 2026-11-09：以前这里固定调 _read_full_screen（整屏检测+识别，
+            #    5 秒级）。现在优先用已缓存的数值框做 ROI OCR —— 整窗截图是准的，
+            #    OCR 只认那一小块，既避开 PrintWindow 区域渲染的坑，又不必每帧
+            #    重跑整屏检测。只有连框都没有时才退回整屏 OCR。
             fresh = capture()
             if fresh is not None:
                 image = fresh
-            one, diag = _read_full_screen(context, param, image)
+            if box is not None:
+                one, diag = _read_region(context, param, image, box)
+            else:
+                one, diag = _read_full_screen(context, param, image)
             if one is None:
                 _note_sample_failure(str(diag.get("error") or "未知原因"))
             return None if one is None else one.value
@@ -5384,13 +5744,49 @@ class LaserReadValueB(CustomRecognition):
         pct_tol = _percent_value(
             param.get("sample_outlier_pct"), DEFAULT_SAMPLE_OUTLIER_PCT
         )
-        mean, agg = _aggregate_samples(samples, abs_tol, pct_tol)
+        # 符号参考：优先用守卫里「上一个判定通过」的读数；守卫还没建立时用
+        # history 最后一项；第一组用定位时顺手读到的 seed（reading.value）。
+        # 2026-11-30：同一块 ROI 会整段丢负号，单看本窗口的多数符号并不可靠，
+        # 必须拿“上一次可信读数”当连续性参考。
+        sign_ref: Optional[float] = None
+        guard_state = _state.get("guard")
+        if isinstance(guard_state, dict) and guard_state.get("reference") is not None:
+            try:
+                sign_ref = float(guard_state["reference"])
+            except (TypeError, ValueError):
+                sign_ref = None
+        if sign_ref is None:
+            hist = _state.get("history")
+            if isinstance(hist, list) and hist:
+                try:
+                    sign_ref = float(hist[-1])
+                except (TypeError, ValueError):
+                    sign_ref = None
+        if sign_ref is None:
+            sign_ref = float(reading.value)
+
+        sign_tol = _number(param.get("sign_flip_tol"), DEFAULT_SIGN_FLIP_TOL)
+        mean, agg = _aggregate_samples(
+            samples,
+            abs_tol,
+            pct_tol,
+            reference=sign_ref,
+            sign_tol=sign_tol,
+        )
         if mean is None:
             _forget_value_box("采样结果为空")
             return CustomRecognition.AnalyzeResult(
                 box=None,
                 detail={"error": "1 秒采样一个数都没读到", "sample_stats": stats},
             )
+
+        _state["last_sign_evidence"] = {
+            "negative": int(agg.get("sign_negative") or 0),
+            "positive": int(agg.get("sign_positive") or 0),
+            "sign": agg.get("sign"),
+            "source": agg.get("sign_source"),
+            "reference": sign_ref,
+        }
 
         _remember_measured(mean)
         # 采样统计留一份：收尾摘要/排查时能看出「这一台机器一秒到底能读几次」
@@ -5409,6 +5805,15 @@ class LaserReadValueB(CustomRecognition):
                 f"；剔除 {len(agg['dropped'])} 个疑似误读 "
                 + "、".join(_fmt(v) for v in agg["dropped"][:4])
             )
+        # 符号投票（2026-11-30）：同一窗口里正负两种读法同时出现时，必须
+        # 把「为什么最后取了这个符号」说清楚，否则以后看日志会以为又跳变了。
+        if agg.get("sign_negative") and agg.get("sign_positive"):
+            extra += (
+                f"；符号不一致（负 {agg['sign_negative']} / 正 {agg['sign_positive']}），"
+                f"{agg.get('sign_source') or '按多数票'}"
+            )
+        elif str(agg.get("sign_source") or "").startswith("按基准"):
+            extra += f"；整窗缺负号，按基准 {_fmt(float(agg['sign_reference']))} 判负"
         # 把「每帧到底渲染了多大」也报出来：现场一眼就能确认优化有没有生效
         # （数字远小于客户区 = 走的是"只渲数值框"快路径）
         grab_note = ""
@@ -5466,6 +5871,11 @@ class LaserReadValueB(CustomRecognition):
             sample_seconds=round(stats["seconds"], 3),
             sample_per_sec=round(rate, 2),
             sample_dropped=agg["dropped"],
+            sample_sign={
+                "negative": agg.get("sign_negative"),
+                "positive": agg.get("sign_positive"),
+                "source": agg.get("sign_source"),
+            },
             value_box=list(box_info["box"]) if box_info else None,
         )
         return CustomRecognition.AnalyzeResult(box=reading.box, detail=detail)
@@ -5595,6 +6005,88 @@ class LaserSweepGuard(CustomAction):
             return True
 
         reference = float(reference)
+
+        # ── 符号翻转保护（2026-11-09，2026-11-30 双向化）───────────────────
+        # 实机现象：参考值 -7.0，当前突然 +6.9，绝对差 13.9 → 被判异常。
+        # 但 |+6.9| 与 |-7.0| 只差 0.1 dB —— 这不是功率跳了 14 dB，而是 OCR
+        # 把负号丢了。
+        #
+        # 2026-11-30 又出现反向污染：前面几组连续丢负号，把基准变成了 +6.66；
+        # 之后读回正确的 -7.29，反而被判“异常”，而且基准一直卡在 +6.66，
+        # 后面整段正确负读数全被当成异常。所以这里必须双向判断：
+        #   · 基准为负、当前为正 → 修当前值（丢负号）；
+        #   · 基准为正、当前为负，且本轮采样确实看见过负号 → 修基准（旧基准才是错的）。
+        # 判据只看绝对值差是否 ≤ sign_flip_tol（默认 1.5 dB）。
+        sign_evidence = _state.get("last_sign_evidence")
+        if not isinstance(sign_evidence, dict):
+            sign_evidence = {}
+        neg_votes = int(sign_evidence.get("negative") or 0)
+        pos_votes = int(sign_evidence.get("positive") or 0)
+        same_magnitude = (
+            abs(abs(current) - abs(reference)) <= param["sign_flip_tol"]
+            and min(abs(current), abs(reference)) >= MIN_SIGN_INFER_ABS
+        )
+        fixes = _state.get("sign_fixes")
+        if not isinstance(fixes, list):
+            fixes = []
+            _state["sign_fixes"] = fixes
+
+        if reference > 0 and current < 0 and same_magnitude and neg_votes > 0:
+            old_ref = reference
+            reference = current
+            guard["reference"] = current
+            repaired = None
+            history = _state.get("history")
+            if isinstance(history, list):
+                for i in range(len(history) - 1, -1, -1):
+                    try:
+                        hv = float(history[i])
+                    except (TypeError, ValueError):
+                        continue
+                    if hv > 0 and abs(abs(hv) - abs(current)) <= param["sign_flip_tol"]:
+                        history[i] = -abs(hv)
+                        repaired = hv
+                        break
+            print(
+                f"[laser_sweep] {phase_prefix}⚠️ 第 {index + 1}/{total} 组（设定 {set_value}）"
+                f"基准 {_fmt(old_ref)} 是之前丢负号留下的正值，本轮读到 {_fmt(current)} "
+                f"且采样看见负号 {neg_votes} 次（正号 {pos_votes} 次），"
+                f"绝对值只差 {_fmt(abs(abs(current) - abs(old_ref)))} dB → 判为基准符号错了，"
+                f"已把基准改回 {_fmt(current)}"
+                + (f"（并修正历史里的 {_fmt(repaired)}）" if repaired is not None else "")
+            )
+            fixes.append(
+                {
+                    "index": index + 1,
+                    "set": set_value,
+                    "raw": old_ref,
+                    "value": current,
+                    "phase": int(_state.get("phase_index") or 0),
+                    "note": "基准负号修正(原 %s)" % _fmt(old_ref),
+                }
+            )
+        elif reference < 0 and current > 0 and same_magnitude:
+            raw_current = current
+            corrected = -abs(current)
+            print(
+                f"[laser_sweep] {phase_prefix}⚠️ 第 {index + 1}/{total} 组（设定 {set_value}）"
+                f"读数 {_fmt(raw_current)} 与基准 {_fmt(reference)} 符号相反，"
+                f"但绝对值只差 {_fmt(abs(abs(current) - abs(reference)))} dB，"
+                f"判为 OCR 丢负号，已按 {_fmt(corrected)} 记录"
+            )
+            current = corrected
+            _state["measured"] = corrected
+            _state["last_measured"] = corrected
+            fixes.append(
+                {
+                    "index": index + 1,
+                    "set": set_value,
+                    "raw": raw_current,
+                    "value": corrected,
+                    "phase": int(_state.get("phase_index") or 0),
+                }
+            )
+
         ok, abs_diff, rel_pct = _tolerance_ok(
             current, reference, param["tolerance_abs"], param["tolerance_pct"]
         )
@@ -5654,12 +6146,26 @@ class LaserSweepGuard(CustomAction):
         #    序列 -95/-797/-8/-85/-14 的**最后 5 个**恰好都不同，却能凑出
         #    一个"跨度很小"的假象。取窗口才是对语义的正确实现。
         recent = abnormal[-int(param["retry_max"]):]
-        if strikes >= param["retry_max"] and _stable_readings(
-            recent,
-            param.get("jump_abs_tol", DEFAULT_JUMP_ABS_TOL),
-            param.get("jump_pct_tol", DEFAULT_JUMP_PCT_TOL),
+        newest = float(abnormal[-1]) if abnormal else float("nan")
+        # ⚠️ 2026-11-09：除了“彼此一致”，还必须过两道安全门：
+        #    ① 单次跳变幅度不超过 max_jump_abs（默认 12 dB）—— 超过就不是
+        #       “稳定跳变”，而是必须人工确认的异常；
+        #    ② 参考值为负、最新值为正时，绝不接受为真实跳变（八成是丢负号）。
+        if (
+            strikes >= param["retry_max"]
+            and abs(newest - reference) <= param["max_jump_abs"]
+            # 2026-11-30：符号相反且幅度接近的“稳定跳变”一律不接受 ——
+            # 那是符号识别问题，不是设备真实跳变。双向都挡。
+            and not (
+                reference * newest < 0
+                and abs(abs(newest) - abs(reference)) <= param["sign_flip_tol"] * 2
+            )
+            and _stable_readings(
+                recent,
+                param.get("jump_abs_tol", DEFAULT_JUMP_ABS_TOL),
+                param.get("jump_pct_tol", DEFAULT_JUMP_PCT_TOL),
+            )
         ):
-            newest = float(abnormal[-1])
             print(
                 f"[laser_sweep] {phase_prefix}⚠️ 第 {index + 1}/{total} 组（设定 {set_value}）"
                 f"连续 {strikes} 次读数都偏离基准，但它们彼此一致"
@@ -6177,6 +6683,30 @@ def _compose_summary(
         if len(jumps) > 10:
             body_lines.append(f"    …另有 {len(jumps) - 10} 个，见 CSV 的「备注」列")
         body_lines.append("  建议：对照设备实际状态复核这几个点，或调大偏差阈值后重扫")
+
+    # ── 负号自动修正留痕（2026-11-09）────────────────────────────────────
+    # 和“跳变”不同：这类点是 OCR 丢了负号后自动恢复的，数值本身可信，
+    # 但也要让人知道程序动过手脚，便于对照原始画面复核。
+    sign_fixes = state.get("sign_fixes")
+    if isinstance(sign_fixes, list) and sign_fixes:
+        body_lines.append("")
+        body_lines.append("【已自动修正的负号】")
+        body_lines.append(
+            f"  共 {len(sign_fixes)} 个点：读数与基准符号相反但绝对值接近，"
+            "已按负值记录（疑似 OCR 丢负号，不是功率跳变）"
+        )
+        for item in sign_fixes[:10]:
+            body_lines.append(
+                "    第 %s 组 设定 %s：%s → %s"
+                % (
+                    item.get("index"),
+                    item.get("set"),
+                    _fmt(float(item.get("raw") or 0)),
+                    _fmt(float(item.get("value") or 0)),
+                )
+            )
+        if len(sign_fixes) > 10:
+            body_lines.append(f"    …另有 {len(sign_fixes) - 10} 个，见 CSV 的「备注」列")
 
     body_lines += [
         "",

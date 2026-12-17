@@ -34,7 +34,7 @@
     //
     //    优化后 ≈ 18 秒/轮（第一轮约 23 秒，因为要 OCR 一次来建定位缓存）：
     //      · 全屏 OCR：只剩第一轮那一次，之后全程复用缓存 → 0
-    //      · 清空输入框：12 次退格 → 约 1.5 秒
+    //      · 清空输入框：12 次 Delete → 约 1.5 秒
     //      · 等画面冻结 → 0.2 秒
     //      · 剩下的就是硬成本：等稳定 10 秒 + 读 B 软件 5.5 秒
     //
@@ -77,10 +77,15 @@
     //
     //  ── 换成别的软件时要改什么 ───────────────────────────────────────────
     //  A 软件（要操作的那个）：
-    //      ① 窗口标题 → assets/interface.json 的 win32.window_regex
-    //      ② 标签文字 → LaserSweepFindTemperature 的 anchor_text
-    //      ③ 偏移比例 → LaserSweepClickValueBox 的 dx_ratio
-    //    就这三样。**不需要再量任何 roi 坐标** —— 同名干扰项由「配对法」自动排除。
+    //      ★ 2026-12-17 起优先用界面上的「A软件选择」下拉框（在 interface.json 的 option 里）：
+    //        · Low_Noise_Drive_Debugger_V2.13（默认）：Temperature → Setting（左右排布）
+    //        · LDPD1.94：LD Temp. Setpoint → Set Temperature（左下角，上下排布）
+    //        两个 case 的 pipeline_override 会把 LaserSweepFindTemperature 和
+    //        LaserSweepClickSetting 的 custom_recognition_param 整套换掉。
+    //      手工改法：① 窗口标题 → assets/interface.json 的 win32.window_regex（现为两软件都匹配）
+    //               ② 标签文字 → LaserSweepFindTemperature 的 anchor_text
+    //               ③ 输入框 → _input_box_between 用标签框+按钮框现场夹（左右、上下两种排布都行）
+    //    **不需要再量任何 roi 坐标** —— 同名干扰项由「配对法」自动排除。
     //
     //  B 软件（要读数的那个）：
     //      ① 窗口标题 → LaserSweepReadValueB 的 window_regex
@@ -230,6 +235,7 @@
             // 标签只认短文本：界面上那些 Tips / 日志行动辄几十个字，
             // 一旦含 "Temperature" 就会冒充成标签（2026-09-22 实测被它带偏过）。
             "anchor_max_chars": 16,
+            "target_max_chars": 16,
 
             "roi": [0, 0, 0, 0],
             "ocr_node": "LaserSweepOcrSetting"
@@ -272,11 +278,14 @@
     //    目标程序（Qt）拿不到 Ctrl 的按下状态 —— 结果全选没生效，反倒把字母 'a'
     //    当成普通字符打了进去，于是每轮数值都往后拼接：
     //        a200a2a281a30a27.a240a2200
-    //    改用「End 到行尾 + 连续 Backspace」就不依赖任何修饰键，稳得多。
+    //    改用「Home 到最前面 + 连续 Delete」就不依赖任何修饰键，稳得多。
+    //    2026-12-17：LDPD1.94 的数值框带温度单位（"25.000 ℃"），单位在最后面。
+    //    「End 到行尾 + Backspace」会先撞上单位，Backspace 删不动 → 旧值清不掉。
+    //    改成「Home 到最前面 + 连续 Delete」：光标在数字开头，向后一个字一个字删。
     "LaserSweepCaretToEnd": {
         "recognition": "DirectHit",
         "action": "ClickKey",
-        "key": 35, // VK_END，把光标移到输入框末尾
+        "key": 36, // VK_HOME，把光标移到输入框最前面（节点名是历史遗留，未改）
         "rate_limit": 0,
         "pre_delay": 0,
         "post_delay": 60,
@@ -285,10 +294,10 @@
     "LaserSweepClearField": {
         "recognition": "DirectHit",
         "action": "ClickKey",
-        "key": 8, // VK_BACK，退格
-        // 重复多少次退格。每次实测约 127 毫秒（框架往目标程序发消息的往返开销），
+        "key": 46, // VK_DELETE，向后删除
+        // 重复多少次 Delete。每次实测约 127 毫秒（框架往目标程序发消息的往返开销），
         // 所以这个数字直接决定这一步要花几秒 —— 原来写 32 是"足够清掉 32 个字符"，
-        // 但输入框里最多也就 "20.5" 这么长，12 次足够，耗时从 4.1 秒降到约 1.5 秒。
+        // 但输入框里最多也就 "25.000 ℃" 这么长，12 次足够，耗时从 4.1 秒降到约 1.5 秒。
         // ⚠️ 如果哪天在日志里看到数值被拼接（比如 "20.525"），
         //    说明有残留字符没清干净，把这个数字调回 32 即可。
         "repeat": 12,
@@ -368,7 +377,9 @@
             //    正常情况下不会再跑一次全屏 OCR（省约 4.5 秒/轮）。
             //    缓存失效（过期 / 窗口尺寸变了 / 被 use_cache=false 关掉）时，
             //    会自动退回「用小 ROI 先试、再全屏」的重新定位路径。
-            "use_cache": true
+            "use_cache": true,
+            "anchor_max_chars": 16,
+            "target_max_chars": 16
         },
         "action": "Click",
         "timeout": 15000,

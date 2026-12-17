@@ -4,7 +4,7 @@
     "interface_version": 2,
     "name": "LaserControlAuto",
     "label": "激光控制自动化",
-    "description": "在低噪声驱动调试软件里自动设置参数，等待稳定后到测量软件读取数值，逐点记录到 CSV。",
+    "description": "在激光器控制软件（A 软件）里自动设置参数，等待稳定后到测量软件读取数值，逐点记录到 CSV。",
     // 应用图标（Project Interface V2 顶层 icon 字段）。
     // 路径相对 interface.json 所在目录：
     //   开发时 = assets/resource/image/...；打包后 = install/resource/image/...
@@ -24,7 +24,7 @@
     //      点「+」也没有任务可加、日志区红字「文件 interface.json 加载失败！」。
     //    要写多条公告，就全塞进这一个字符串里，中间用 --- 分隔。
     //    tools/install.py 里已经加了自检：真写成数组会在打包时自动降级并告警。
-    "welcome": "## 使用前请先确认\n\n1. **A 软件**（要设置参数的那个）已经打开，并且停在含目标参数的那一页。\n2. **B 软件**（要读数值的那个）也已经打开。\n3. 在下面的「扫描设置」里填好**起始值 / 结束值**，以及**步长**或**扫描点数**（二选一，点数填 0 就走步长），还有**输出文件夹**。\n4. 在「扫描方向」里选**正向**（从小到大，默认）、**反向**（从大到小）、**先正后反** 或 **先反后正**。选后两种时，同一个任务会连续扫两轮，每轮各生成一份 CSV（文件名带 `_正向` / `_反向` 标记）。\n\n点「开始任务」后程序会自动完成整个扫描，期间请不要用手去动鼠标键盘。\n\n结果会保存成 CSV 文件，路径在运行日志里会打印出来。\n\n---\n\n扫描结束后如果想直接看曲线，执行独立任务「绘制曲线图」：它会自动选最近那一轮导出的 CSV，以温度为横轴、B 软件读数为纵轴画成 PNG，保存在 CSV 同一目录。如果那一轮生成了**两份** CSV（先正后反 / 先反后正），两张图都会画出来。",
+    "welcome": "## 使用前请先确认\n\n1. **A 软件**（要设置参数的那个）已经打开，并且停在含目标参数的那一页；先在「A 软件选择」里选对要控制的 A 软件（默认旧版 Low_Noise_Drive_Debugger_V2.13，新版选 LDPD1.94）。\n2. **B 软件**（要读数值的那个）也已经打开。\n3. 在下面的「扫描设置」里填好**起始值 / 结束值**，以及**步长**或**扫描点数**（二选一，点数填 0 就走步长），还有**输出文件夹**。\n4. 在「扫描方向」里选**正向**（从小到大，默认）、**反向**（从大到小）、**先正后反** 或 **先反后正**。选后两种时，同一个任务会连续扫两轮，每轮各生成一份 CSV（文件名带 `_正向` / `_反向` 标记）。\n\n点「开始任务」后程序会自动完成整个扫描，期间请不要用手去动鼠标键盘。\n\n结果会保存成 CSV 文件，路径在运行日志里会打印出来。\n\n---\n\n扫描结束后如果想直接看曲线，执行独立任务「绘制曲线图」：它会自动选最近那一轮导出的 CSV，以温度为横轴、B 软件读数为纵轴画成 PNG，保存在 CSV 同一目录。如果那一轮生成了**两份** CSV（先正后反 / 先反后正），两张图都会画出来。",
     "version": "1.0.0",
     "contact": "https://github.com/connorjam/LaserControlAuto",
     "github": "https://github.com/connorjam/LaserControlAuto",
@@ -40,10 +40,12 @@
             "type": "Win32",
             "win32": {
                 "class_regex": ".*",
-                // A 软件（Low_Noise_Drive_Debugger_V2.13.exe）的窗口标题，实测为：
+                // A 软件窗口标题（正则）。两个 A 软件都支持（具体控制哪个由「A软件选择」决定）：
                 //     Low Noise Driver Debugger V2.13        （class = Qt5QWindowIcon）
-                // 用 \s+ 匹配空格，标题里的版本号变了也不影响。
-                "window_regex": "Low\\s+Noise\\s+Driver\\s+Debugger",
+                //     LDPD 1.94                              （class = Qt693QWindowIcon，实测）
+                // 用 \s+ 匹配空格，标题里的版本号变了也不影响；1.94 的点要转义。
+                // ⚠️ Win32 控制器要求窗口唯一匹配：只开你选的那一个 A 软件，两个同时开就连不上。
+                "window_regex": "Low\\s+Noise\\s+Driver\\s+Debugger|LDPD\\s*1\\.94",
                 // 截图方式。文档: https://maafw.xyz/docs/2.4-ControlMethods
                 //
                 // ⚠️ 用 FramePool，不要用 PrintWindow / Background：
@@ -146,6 +148,7 @@
                 "扫描"
             ],
             "option": [
+                "A软件选择",
                 "扫描设置",
                 "读数校验",
                 "读数采样"
@@ -279,6 +282,94 @@
                         "LaserSweepDirection": {
                             "custom_action_param": {
                                 "direction": "reverse_forward"
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        // ==================================================================
+        //  「A软件选择」—— 2026-12-17 新增：切换要操作的 A 软件（激光器控制软件）
+        //
+        //  之前只控制 Low_Noise_Drive_Debugger_V2.13.exe；现在多了一个新软件
+        //  LDPD1.94.exe（D:\Study_files\Laser_ctrl\LDPD1.94\release）。
+        //
+        //  两个 A 软件的温控区布局不同，所以选中哪个 case，就由它的
+        //  pipeline_override 把激光控件的定位参数整套换成那一套：
+        //    · Low_Noise_Drive_Debugger_V2.13（默认）：Temperature + Setting
+        //      （标签和输入框、按钮在同一行，输入框在「标签→按钮」之间）
+        //    · LDPD1.94：LD Temp. Setpoint + Set Temperature
+        //      （都在左下角；输入框在标签正下方、Set Temperature 按钮正上方）
+        //
+        //  ⚠️ pipeline_override 对 custom_recognition_param 是整体替换，
+        //     两个 case 都必须把 LaserSweepFindTemperature 和
+        //     LaserSweepClickSetting 的所有字段写全（少一个就等于抹掉）。
+        //  B 软件（功率读数）的配置不在这里，保持原样不动。
+        // ==================================================================
+        "A软件选择": {
+            "type": "select",
+            "label": "A 软件选择（激光器控制软件）",
+            "description": "选择要自动操作的 A 软件（设置参数的那个）。\n\n- **Low_Noise_Drive_Debugger_V2.13（默认，旧版）**：控制 Low_Noise_Drive_Debugger_V2.13.exe，锚点是 Temperature 那个输入框；\n- **LDPD1.94（新版）**：控制 LDPD1.94.exe，温控区在左下角：标签 LD Temp. Setpoint，输入框 25.000 ℃，按钮 Set Temperature。\n\n只打开你选的那一个 A 软件（两个窗口同时开会连不上控制器）。B 软件（功率读数软件）不受这个选项影响。",
+            "default_case": "Low_Noise_Drive_Debugger_V2.13",
+            "cases": [
+                {
+                    "name": "Low_Noise_Drive_Debugger_V2.13",
+                    "label": "Low_Noise_Drive_Debugger_V2.13（旧版，默认）",
+                    "description": "控制旧版 A 软件 Low_Noise_Drive_Debugger_V2.13.exe 的 Temperature / Setting 控件。",
+                    "pipeline_override": {
+                        "LaserSweepFindTemperature": {
+                            "custom_recognition_param": {
+                                "anchor_text": "Temperature",
+                                "target_text": "Setting",
+                                "return_box": "input",
+                                "near_text": ["Module Config", "ModuleConfig"],
+                                "use_cache": true,
+                                "anchor_max_chars": 16,
+                                "target_max_chars": 16,
+                                "roi": [0, 0, 0, 0],
+                                "ocr_node": "LaserSweepOcrSetting"
+                            }
+                        },
+                        "LaserSweepClickSetting": {
+                            "custom_recognition_param": {
+                                "anchor_text": "Temperature",
+                                "target_text": "Setting",
+                                "roi": [0, 0, 0, 0],
+                                "ocr_node": "LaserSweepOcrSetting",
+                                "use_cache": true,
+                                "anchor_max_chars": 16,
+                                "target_max_chars": 16
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "LDPD1.94",
+                    "label": "LDPD1.94（新版）",
+                    "description": "控制新版 A 软件 LDPD1.94.exe 的温控区：左下角标签 LD Temp. Setpoint → 输入框 25.000 ℃ → 按钮 Set Temperature（输入框在标签正下方、按钮正上方）。",
+                    "pipeline_override": {
+                        "LaserSweepFindTemperature": {
+                            "custom_recognition_param": {
+                                "anchor_text": ["LD Temp. Setpoint", "LD Temp Setpoint", "Temp. Setpoint"],
+                                "target_text": ["Set Temperature", "SetTemperature"],
+                                "return_box": "input",
+                                "near_text": [],
+                                "use_cache": true,
+                                "anchor_max_chars": 32,
+                                "target_max_chars": 24,
+                                "roi": [0, 0, 0, 0],
+                                "ocr_node": "LaserSweepOcrSetting"
+                            }
+                        },
+                        "LaserSweepClickSetting": {
+                            "custom_recognition_param": {
+                                "anchor_text": ["LD Temp. Setpoint", "LD Temp Setpoint", "Temp. Setpoint"],
+                                "target_text": ["Set Temperature", "SetTemperature"],
+                                "roi": [0, 0, 0, 0],
+                                "ocr_node": "LaserSweepOcrSetting",
+                                "use_cache": true,
+                                "anchor_max_chars": 32,
+                                "target_max_chars": 24
                             }
                         }
                     }

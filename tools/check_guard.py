@@ -192,6 +192,8 @@ def reset_state(**overrides):
         sample_param={},
         scan_settings_from_task=False,
         jumps=[],
+        sign_fixes=[],
+        last_sign_evidence={},
         last_note="",
     )
     ls._state.update(overrides)
@@ -1470,6 +1472,87 @@ _plain = _note_csv.read_text(encoding="utf-8-sig").strip().splitlines()[1].split
 check("常规读数（无跳变）备注列为空",
       len(_plain) == 5 and _plain[4] == "", str(_plain))
 _note_csv.unlink(missing_ok=True)
+
+# --------------------------------------------------------------------------- #
+# ⑰ 2026-11-09 新增：OCR 丢负号的符号翻转保护 + 最大跳变限制
+# --------------------------------------------------------------------------- #
+print()
+print("=" * 78)
+print("⑰ 符号翻转保护：-7 的负号丢了读成 +6.9，应自动修正并记录")
+print("=" * 78)
+
+reset_state(
+    measured=None,
+    last_measured=-7.0,
+    history=[-7.0],
+    guard={"reference": -7.0, "strikes": 0, "abnormal": []},
+)
+ls._state["measured"] = 6.95
+_ctx_sign = FakeContext()
+guard_action(_ctx_sign, retry_max=5, tolerance_abs=3.0, tolerance_pct=1.0)
+check("符号翻转直接走 Record（不重测、不判跳变）",
+      _ctx_sign.last_next == ["LaserSweepRecord"], str(_ctx_sign.last_next))
+check("测量值已修正为 -6.95", ls._state.get("measured") == -6.95, str(ls._state.get("measured")))
+check("sign_fixes 留痕 1 条",
+      len(ls._state.get("sign_fixes") or []) == 1, str(ls._state.get("sign_fixes")))
+
+_sign_csv = _tmp_file("_check_guard_sign.csv")
+_sign_csv.write_text("序号,设定参数,B软件测量值,时间,备注\n", encoding="utf-8-sig")
+ls._state["csv_path"] = _sign_csv
+ls._append_row(ls._state.get("measured"))
+_sign_rows = _sign_csv.read_text(encoding="utf-8-sig").strip().splitlines()
+check("CSV 备注标明负号修正",
+      len(_sign_rows) == 2 and "负号修正" in _sign_rows[1].split(",")[4],
+      str(_sign_rows[-1] if _sign_rows else ""))
+_sign_csv.unlink(missing_ok=True)
+
+print()
+print("⑰b 单次跳变超过 max_jump_abs 时不得被当成“稳定跳变”接受")
+reset_state(
+    measured=None,
+    last_measured=-7.0,
+    history=[-7.0],
+    guard={"reference": -7.0, "strikes": 0, "abnormal": []},
+)
+_jump_ctx = FakeContext()
+for _v in (-25.0, -25.1, -25.05, -25.0, -25.1):
+    ls._state["measured"] = _v
+    _jump_ctx = FakeContext()
+    guard_action(
+        _jump_ctx,
+        retry_max=5,
+        tolerance_abs=3.0,
+        tolerance_pct=1.0,
+        continue_on_abnormal=False,
+    )
+check("18 dB 的稳定跳变不被接受，最终走异常终止节点",
+      _jump_ctx.last_next == ["LaserSweepAbnormalStop"], str(_jump_ctx.last_next))
+
+print()
+print("⑰c 2026-11-30：旧基准被丢负号污染成正数时，读到真负值应修基准而不是判异常")
+reset_state(
+    measured=None,
+    last_measured=6.66,
+    history=[5.03, 5.38, 6.66],
+    guard={"reference": 6.66, "strikes": 0, "abnormal": []},
+    last_sign_evidence={"negative": 21, "positive": 0, "sign": -1, "source": "全为负"},
+)
+ls._state["measured"] = -7.29
+_repair_ctx = FakeContext()
+guard_action(_repair_ctx, retry_max=5, tolerance_abs=3.0, tolerance_pct=1.0)
+check("直接记录（不重测、不判跳变）",
+      _repair_ctx.last_next == ["LaserSweepRecord"], str(_repair_ctx.last_next))
+check("测量值保持 -7.29",
+      ls._state.get("measured") == -7.29, str(ls._state.get("measured")))
+check("基准已从 +6.66 修正为 -7.29",
+      (ls._state.get("guard") or {}).get("reference") == -7.29,
+      str(ls._state.get("guard")))
+check("history 最后一项同步为 -7.29",
+      (ls._state.get("history") or [])[-1] == -7.29,
+      str(ls._state.get("history")))
+check("修基准留痕写明原值",
+      any("基准负号修正" in str(x.get("note")) for x in (ls._state.get("sign_fixes") or [])),
+      str(ls._state.get("sign_fixes")))
 
 print()
 print("=" * 78)
