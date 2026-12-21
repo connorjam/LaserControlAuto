@@ -1,17 +1,24 @@
 <!-- markdownlint-disable MD033 MD041 -->
 <p align="center">
-  <img alt="LOGO" src="docs/zh_cn/develop/maalaser-logo_512.png" width="160" height="160" />
+  <img alt="LaserControlAuto" src="docs/zh_cn/develop/maalaser-logo_512.png" width="140" height="140" />
 </p>
 
-<div align="center">
+<h1 align="center">激光控制自动化 · LaserControlAuto</h1>
 
-# 激光控制自动化 · LaserControlAuto
+<p align="center">在激光器控制软件里自动设置参数，等设备稳定后到测量软件读取数值，逐点记进 CSV。</p>
 
-在激光器控制软件里自动设置参数，等设备稳定后到测量软件读取数值，逐点记进 CSV。
+<p align="center">
+  <a href="https://github.com/connorjam/LaserControlAuto/releases"><img alt="最新版本" src="https://img.shields.io/github/v/release/connorjam/LaserControlAuto?style=flat-square"></a>
+  <a href="https://github.com/connorjam/LaserControlAuto/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/connorjam/LaserControlAuto?style=flat-square"></a>
+  <img alt="Windows 10/11 x64" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square">
+  <img alt="MaaFramework v5.15.0" src="https://img.shields.io/badge/MaaFramework-v5.15.0-blue?style=flat-square">
+</p>
 
-由 [MaaFramework](https://github.com/MaaXYZ/MaaFramework) 驱动 · [下载最新版本](https://github.com/connorjam/LaserControlAuto/releases) · [问题反馈](https://github.com/connorjam/LaserControlAuto/issues)
-
-</div>
+<p align="center">
+  由 <a href="https://github.com/MaaXYZ/MaaFramework">MaaFramework</a> 驱动 ·
+  <a href="https://github.com/connorjam/LaserControlAuto/releases">下载最新版本</a> ·
+  <a href="https://github.com/connorjam/LaserControlAuto/issues">问题反馈</a>
+</p>
 
 ---
 
@@ -27,6 +34,31 @@
 
 扫描范围、步长或点数、等待时间、保存位置都在界面上填，不用改代码。程序用文字识别找界面上的控件，不用提前量坐标，换电脑或调整窗口大小也不受影响。
 
+## 功能亮点
+
+- **整条链路自动跑**：设参 → 等待稳定 → 读数 → 写 CSV → 下一个值，中途不用人盯着。
+- **两款 A 软件内置支持**：`Low_Noise_Drive_Debugger_V2.13`（默认）与 `LDPD1.94` 在「A 软件选择（激光器控制软件）」里切换。
+- **不量坐标**：按界面文字定位控件，换电脑或调整窗口大小不用改配置。
+- **读数更可信**：1 秒多点采样取平均，超差自动重测，连续异常会留痕并发送告警邮件。
+- **四种扫描方向**：正向、反向、先正后反、先反后正；后两种自动跑两轮、各出一份 CSV。
+- **结果直接可用**：UTF-8 BOM 的 CSV 用 Excel 打开不乱码，还能用「绘制曲线图」任务生成 PNG 曲线图。
+
+## 目录
+
+- [它做什么](#它做什么)
+- [功能亮点](#功能亮点)
+- [快速开始](#快速开始)
+- [任务列表](#任务列表)
+- [扫描设置](#扫描设置)
+- [结果文件](#结果文件)
+- [绘制曲线图](#绘制曲线图)
+- [常见问题](#常见问题)
+- [换成别的软件](#换成别的软件)
+- [开发](#开发)
+- [更新记录](#更新记录)
+- [鸣谢](#鸣谢)
+- [许可证](#许可证)
+
 ## 快速开始
 
 需要准备：
@@ -41,7 +73,7 @@
 操作步骤：
 
 1. 控制器选「桌面端」，资源选「默认」
-2. 「A 软件选择」里选择你用的控制软件：`Low_Noise_Drive_Debugger_V2.13`（旧版，默认）或 `LDPD1.94`（新版）。只打开你选的那一个 A 软件，两个窗口同时开会连不上控制器
+2. 「A 软件选择（激光器控制软件）」里选择你用的控制软件：`Low_Noise_Drive_Debugger_V2.13`（旧版，默认）或 `LDPD1.94`（新版）。只打开你选的那一个 A 软件，两个窗口同时开会连不上控制器
 3. 在「激光参数扫描」的「扫描设置（范围、方向与输出）」里点「展开设置」，填好起始值、结束值、步长或扫描点数
 4. 选「扫描方向」
 5. 勾选「激光参数扫描」，点开始。想停下就点界面上的停止按钮
@@ -154,10 +186,11 @@ CSV 用 UTF-8 BOM 编码，Excel 双击打开不会乱码：
 | --- | --- |
 | 提示「应用程序无法正常启动」 | 安装 VC++ 运行库 |
 | 任务列表是空的 | `interface.json` 没加载成功，看日志里有没有「文件 interface.json 加载失败」；常见原因是 `welcome` 写成了字符串数组，见[打包文档](docs/zh_cn/develop/packaging.md) |
-| 点开始没反应，A 软件没动静 | 确认 A 软件已打开，且「A 软件选择」选对了 |
+| 点开始没反应，A 软件没动静 | 确认 A 软件已打开，且「A 软件选择（激光器控制软件）」选对了 |
 | 提示找不到窗口 | 窗口标题对不上，见「换成别的软件」 |
 | 数值一直读不到 | 确认 B 软件已打开，读数标签的文字是对的 |
 | 数值和手抄的略有出入 | 正常，CSV 里是 1 秒内的平均值，不是某一瞬间的值 |
+| LDPD1.94 温度小数位一直不变（32.1 后还是 32.1） | 升级到 v1.1.9 或以上；新版用三击全选清空输入框 |
 | 没收到邮件 | 看「通知方式」是不是 `off`，确认邮箱、授权码、端口填对；先跑一次「邮件测试」 |
 | 扫描中途停了 | 「异常后继续测试」被关掉了，且连续读数异常触发了保护；看日志或告警邮件 |
 | 某几行是空的 | 这一组连续多次异常，并且「保留异常读数」关掉了，或一个数都没读到 |
@@ -172,7 +205,7 @@ CSV 用 UTF-8 BOM 编码，Excel 双击打开不会乱码：
 
 ### A 软件（被操作的那个）
 
-「A 软件选择」里已经内置两个版本：`Low_Noise_Drive_Debugger_V2.13`（旧版，默认）和 `LDPD1.94`（新版）。用这两款选一下就行。
+「A 软件选择（激光器控制软件）」里已经内置两个版本：`Low_Noise_Drive_Debugger_V2.13`（旧版，默认）和 `LDPD1.94`（新版）。用这两款选一下就行。
 
 用其它 A 软件：改 `assets/interface.json`（打包后在软件目录的 `interface.json`）的 `controller[].win32.window_regex`（窗口标题，写成 `^...$` 的格式），再改 `resource/pipeline/my_task.json` 里 `LaserSweepFindTemperature` 的 `anchor_text`（参数标签文字）。界面有多个同名标签时，用 `near_text` 或 `anchor_index` 指定是哪一个。
 
@@ -186,15 +219,15 @@ CSV 用 UTF-8 BOM 编码，Excel 双击打开不会乱码：
 
 ```bash
 python tools/prepare_embedded_python.py
-python tools/install.py v1.1.0 win x86_64
+python tools/install.py v1.1.9 win x86_64
 python tools/pack_zip.py
 ```
 
-打一个 `v*` 标签推上去，GitHub Actions 会自动打包并创建 Release。只改了脚本或配置时，可以用 `python tools/pack_hotfix.py v1.1.0` 打一个小得多的热修复包。
+打一个 `v*` 标签推上去，GitHub Actions 会自动打包并创建 Release。只改了脚本或配置时，可以用 `python tools/pack_hotfix.py v1.1.9` 打一个小得多的热修复包。
 
 改完代码可以跑自检（不用连软件）：`tools/` 下的 `check_pickers.py`、`check_output.py`、`check_guard.py`、`check_sample.py`、`check_plot.py`。
 
-已验证的版本：MaaFramework v5.15.0、MFAAvalonia v2.16.4、Python 3.13.7。
+当前使用的工具链：MaaFramework v5.15.0、MFAAvalonia v2.16.4、Python 3.13.7。
 
 ### 目录结构
 
@@ -206,6 +239,19 @@ LaserControlAuto/
 ├── docs/          文档
 └── .github/       GitHub Actions
 ```
+
+## 更新记录
+
+下表仅列主要版本节点，完整记录见 [Releases](https://github.com/connorjam/LaserControlAuto/releases)。
+
+| 版本 | 主要更新 |
+| --- | --- |
+| v1.1.9 | 修复 LDPD1.94 温度输入框在 0.1 步进时小数位不变；输入框改为三击全选 → Delete → 键入新值 |
+| v1.1.5 | 新增「A 软件选择（激光器控制软件）」，支持 `Low_Noise_Drive_Debugger_V2.13` 与 `LDPD1.94`；支持 LDPD1.94 上下排布温控区定位 |
+| v1.1.0 | 升级 MaaFramework v5.15.0 / MFAAvalonia v2.16.4；新增扫描方向与两段扫描 |
+| v1.0.21 | 新增绘制曲线图任务并设置软件图标 |
+| v1.0.17 | 新增读数采样、读数校验与告警邮件 |
+| v1.0.8 | 新增按扫描点数扫描、结果目录与文件名自定义 |
 
 ## 鸣谢
 
