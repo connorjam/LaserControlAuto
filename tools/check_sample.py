@@ -886,22 +886,55 @@ check("窗口匹配同时认得旧版和 LDPD 1.94 的窗口标题",
       bool(re.search(_win_regex, "Low Noise Driver Debugger V2.13"))
       and bool(re.search(_win_regex, "LDPD 1.94")), str(_win_regex))
 
-# ── 清空输入框改方向（2026-12-17）：LDPD1.94 的 "25.000 ℃" 单位在末尾，Backspace 删不动 ──
-_clear_to_start = pipeline.get("LaserSweepCaretToEnd") or {}
-_clear_field = pipeline.get("LaserSweepClearField") or {}
-check("清空输入框第一步用 Home（VK_HOME=36），不再用 VK_END=35",
-      _clear_to_start.get("action") == "ClickKey" and _clear_to_start.get("key") == 36,
-      str(_clear_to_start.get("key")))
-check("清空输入框第二步用 Delete（VK_DELETE=46），不再用 VK_BACK=8",
-      _clear_field.get("action") == "ClickKey" and _clear_field.get("key") == 46,
-      str(_clear_field.get("key")))
-check("清空链路仍完整：ClickValueBox→CaretToEnd→ClearField→TypeParam",
-      pipeline["LaserSweepClickValueBox"].get("next") == ["LaserSweepCaretToEnd"]
-      and _clear_to_start.get("next") == ["LaserSweepClearField"]
-      and _clear_field.get("next") == ["LaserSweepTypeParam"],
-      f"{pipeline['LaserSweepClickValueBox'].get('next')} / {_clear_to_start.get('next')} / {_clear_field.get('next')}")
-check("Delete 次数放得下 '25.000 ℃'（8 个字符）",
-      int(_clear_field.get("repeat", 0)) >= len("25.000 ℃"), str(_clear_field.get("repeat")))
+# ── 清空输入框（2026-12-21）：三击全选 → Delete → 键入新值 ──
+# QDoubleSpinBox 有最小值下限，Home+Delete / End+Backspace 都删不干净（小数位不变）。
+# 全选改用 QLineEdit 自带的三击选中整行（不用全局键盘 / keybd_event）。
+_sel = pipeline.get("LaserSweepSelectAll") or {}
+_sel_del = pipeline.get("LaserSweepDeleteSelection") or {}
+check("全选链路从 FindTemperature 进入 LaserSweepSelectAll 自定义动作",
+      pipeline["LaserSweepFindTemperature"].get("next") == ["LaserSweepSelectAll"]
+      and _sel.get("action") == "Custom"
+      and _sel.get("custom_action") == "laser_sweep_select_all"
+      and _sel.get("target") == "LaserSweepFindTemperature"
+      and _sel.get("next") == ["LaserSweepDeleteSelection"],
+      f"{pipeline['LaserSweepFindTemperature'].get('next')} / {_sel.get('custom_action')} / {_sel.get('next')}")
+check("全选后 Delete(46) 删掉旧文本再进 TypeParam",
+      _sel_del.get("action") == "ClickKey" and _sel_del.get("key") == 46
+      and _sel_del.get("next") == ["LaserSweepTypeParam"],
+      f"{_sel_del.get('key')} / {_sel_del.get('next')}")
+_old_clear_nodes = ("LaserSweepCaretToEnd", "LaserSweepClearField",
+                    "LaserSweepClearTailToEnd", "LaserSweepClearTailBackspace",
+                    "LaserSweepSelectAllDown", "LaserSweepSelectAllPressA", "LaserSweepSelectAllUp",
+                    "LaserSweepClickValueBox")
+check("上一版失败的清空旧节点已移除",
+      all(name not in pipeline for name in _old_clear_nodes),
+      str([name for name in _old_clear_nodes if name in pipeline]))
+check("LaserSweepSelectAll 自定义动作已注册（三击全选）",
+      hasattr(ls, "LaserSweepSelectAll")
+      and "三击" in (ls.LaserSweepSelectAll.__doc__ or "")
+      and "keybd_event" not in (ls.LaserSweepSelectAll.__doc__ or ""))
+
+class _SelJob:
+    succeeded = True
+    def wait(self): return self
+
+class _SelController:
+    def __init__(self): self.clicks = []
+    def post_click(self, x, y):
+        self.clicks.append((x, y))
+        return _SelJob()
+
+class _SelContext:
+    tasker = type("T", (), {"controller": _SelController()})()
+
+class _SelArg:
+    box = (100, 200, 60, 20)
+
+_sel_ctx = _SelContext()
+_sel_ok = ls.LaserSweepSelectAll().run(_sel_ctx, _SelArg())
+check("LaserSweepSelectAll：在输入框中心连点三次，返回成功",
+      _sel_ok is True and _sel_ctx.tasker.controller.clicks == [(130, 210)] * 3,
+      f"{_sel_ok} / {getattr(_sel_ctx.tasker.controller, 'clicks', None)}")
 _check_parent = interface["option"]["读数校验"]
 check("「读数校验」是折叠分组（checkbox + 展开设置按钮）",
       _check_parent.get("type") == "checkbox"

@@ -3365,49 +3365,6 @@ def _send_alert(param: dict[str, Any], info: dict[str, Any], **kwargs: Any) -> d
 
 
 # --------------------------------------------------------------------------- #
-# 控制器的小配置
-# --------------------------------------------------------------------------- #
-def _configure_controller(context: Context) -> None:
-    """尽最大努力把常用修饰键声明为「后台受管键」。
-
-    背景（踩过的坑）：Win32 走 PostMessage 系列输入方式时，单独发 KeyDown(Ctrl)
-    再发 ClickKey(A)，目标程序（Qt）拿不到 Ctrl 的按下状态 —— Ctrl+A 全选不生效，
-    反倒把字母 'a' 当普通字符打了进去，于是数值每轮往后拼接：
-        a200a2a281a30a27.a240a2200
-
-    官方文档给的解法就是声明受管键（docs/zh_cn/2.4-控制方式说明.md「后台受管键守护」）：
-        MaaControllerSetOption(ctrl, MaaCtrlOption_BackgroundManagedKeys, keycodes, ...)
-
-    ⚠️ 当前流水线已经改成**不依赖修饰键**的「Home + Delete」清空方案，
-    所以这里只是顺手设置：成功最好，失败（比如框架版本过旧没这个选项）也不影响流程。
-    """
-    try:
-        controller = context.tasker.controller
-    except Exception as exc:  # noqa: BLE001 - 纯尽力而为的配置
-        print(f"[laser_sweep] 取不到控制器，跳过后台受管键设置: {exc}")
-        return
-
-    # Ctrl(17) / Alt(18) / Shift(16) / Win(91)
-    keys = [17, 18, 16, 91]
-
-    setter = getattr(controller, "set_background_managed_keys", None)
-    if setter is None:
-        print("[laser_sweep] 当前框架版本的绑定没有 set_background_managed_keys，已跳过")
-        return
-
-    try:
-        ok = bool(setter(keys))
-    except Exception as exc:  # noqa: BLE001
-        print(f"[laser_sweep] 声明后台受管键失败（框架版本可能不支持）: {exc}")
-        return
-
-    if ok:
-        print(f"[laser_sweep] 已声明后台受管键 {keys}（Ctrl/Alt/Shift/Win）")
-    else:
-        print("[laser_sweep] 后台受管键设置被拒绝（框架版本可能过旧），已忽略")
-
-
-# --------------------------------------------------------------------------- #
 # B 软件窗口：独立截图（方案 A）
 #
 # ⚠️ 2026-10-27 按实测重写了整条截图链路 —— 原因是「1 秒多点采样」把截图
@@ -4097,8 +4054,8 @@ class LaserSweepBegin(CustomAction):
         # 上一轮找到的 B 软件窗口可能已经关了，清掉重新找
         _window_cache.clear()
 
-        # 尽力声明后台受管键（修饰键）；失败也不影响主流程
-        _configure_controller(context)
+        # 2026-12-21：原「后台受管键」方案在 5.15.0 的 Agent 代理下返回 false、不可用；
+        # 全选改由 LaserSweepSelectAll 自定义动作（在输入框中心连点三下）负责。
 
         # 每轮等待时长：UI 上填的是「秒」，流水线用的是毫秒，在这里换算一次
         if not _apply_wait_seconds(context, param):
@@ -4393,6 +4350,42 @@ class LaserClickRightOf(CustomAction):
             print(f"[laser_sweep] 点击失败: {exc}")
             return False
         return True
+
+
+# --------------------------------------------------------------------------- #
+# ②c 三击全选输入框内容（2026-12-21）
+# --------------------------------------------------------------------------- #
+@AgentServer.custom_action("laser_sweep_select_all")
+class LaserSweepSelectAll(CustomAction):
+    """在输入框中心连点三下 → QLineEdit 的「三击选中整行」全选。
+
+    不依赖全局键盘状态：Qt6.9.2 的 QDoubleSpinBox 实测，三击后
+    selectedText() == '32.100 ℃'，随后 InputText 32.2 → value 32.2。
+    argv.box 是 LaserSweepFindTemperature 的 return_box=input 框（由节点 target 传入）。
+    """
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        box = tuple(argv.box or ())
+        if len(box) != 4 or box[2] <= 0 or box[3] <= 0:
+            print(f"[laser_sweep] 拿不到输入框的框（argv.box={argv.box}），无法三击全选")
+            return False
+        cx, cy = _center(box)
+        x, y = int(round(cx)), int(round(cy))
+        try:
+            controller = context.tasker.controller
+            for i in range(3):
+                job = controller.post_click(x, y)
+                job.wait()
+                if not bool(job.succeeded):
+                    print(f"[laser_sweep] ❌ 三击全选第 {i + 1} 次点击失败")
+                    return False
+                if i < 2:
+                    time.sleep(0.03)
+            print(f"[laser_sweep]   三击全选：({x}, {y}) ×3")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"[laser_sweep] 三击全选失败: {exc}")
+            return False
 
 
 # --------------------------------------------------------------------------- #

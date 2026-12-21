@@ -34,9 +34,10 @@
     //
     //    优化后 ≈ 18 秒/轮（第一轮约 23 秒，因为要 OCR 一次来建定位缓存）：
     //      · 全屏 OCR：只剩第一轮那一次，之后全程复用缓存 → 0
-    //      · 清空输入框：12 次 Delete → 约 1.5 秒
+    //      · 清空输入框：三击全选 → Delete（2026-12-21 改，未重测）
     //      · 等画面冻结 → 0.2 秒
     //      · 剩下的就是硬成本：等稳定 10 秒 + 读 B 软件 5.5 秒
+    //      （上面是 2026-10-12 的实测；2026-12-21 起清空改为三击全选 → Delete）
     //
     //  ── 还想再快，就动这两处（按收益排）─────────────────────────────────
     //      ① 「等待秒数」：设备实际多久稳定就填多少 —— 这是唯一"该等"的时间。
@@ -245,92 +246,41 @@
         "rate_limit": 0,
         "pre_delay": 0,
         "post_delay": 0,
-        "next": ["LaserSweepClickValueBox"],
+        "next": ["LaserSweepSelectAll"],
         // 找不到这个词就没必要继续了，直接报错停下
         "on_error": ["LaserSweepAbort"]
     },
 
-    // ---------- ④ 点 "Temperature" 右侧的输入框 ----------
-    "LaserSweepClickValueBox": {
+    // ---------- ④ 全选输入框原内容 → 删除（2026-12-21） ----------
+    // QDoubleSpinBox 有最小值下限：不管从前面 Delete 还是从后面 Backspace，
+    // 删到一半就会被 Qt 的校验器卡住（文本停在 ".100" 删不动），小数位永远
+    // 保持上一轮的值。正确做法：「全选 → Delete → 直接键入新值」—— 把旧文本
+    // 整个选中后一次删掉，不走最小值的中间态。
+    //
+    // 全选用「在输入框中心连点三下」：QLineEdit 自带三击选中整行（Qt6.9.2 实测
+    // QDoubleSpinBox 下 selectedText == "32.100 ℃"），全部走普通 post_click，
+    // 不用 ctypes keybd_event，也不用后台受管键 / Ctrl 状态（二者在 5.15.0 的
+    // Agent 代理里都不可用，曾导致 v1.1.7 直接失败、v1.1.8 的 keybd_event 不优雅）。
+    "LaserSweepSelectAll": {
         "recognition": "DirectHit",
         "action": "Custom",
-        "custom_action": "laser_click_right_of",
-        // 锚点框从这里传进自定义动作（会落在 argv.box）
+        "custom_action": "laser_sweep_select_all",
+        // 输入框的框要从 LaserSweepFindTemperature 的识别结果传进 argv.box
         "target": "LaserSweepFindTemperature",
-        "custom_action_param": {
-            // 默认点「target 节点识别出来的框」的中心 —— 也就是
-            // LaserSweepFindTemperature 现场夹出来的那个输入框。
-            //
-            // ⚠️ 这里不要再写 dx_ratio / dy_ratio 了：那是「标签中心 + 窗口宽度 × 比例」
-            //    的老办法，界面控件的间距并不会跟着窗口等比缩放，换台电脑就会点偏
-            //    （2026-09-22 换机实测：1331x720 的机器上量出来的 0.0736 到小窗口上直接失准）。
-            //    真需要额外微调时，可以填 dx_px / dy_px（像素）或 dx_ratio / dy_ratio（比例）。
-        },
-        "rate_limit": 0,
-        "pre_delay": 0,
-        "post_delay": 150,
-        "next": ["LaserSweepCaretToEnd"]
-    },
-
-    // ---------- ⑤ 清空输入框 ----------
-    // ⚠️ 这里刻意不使用 Ctrl+A，原因是踩过坑：
-    //    Win32 走 PostMessage 系列输入方式时，单独发 KeyDown(Ctrl) 再发 ClickKey(A)，
-    //    目标程序（Qt）拿不到 Ctrl 的按下状态 —— 结果全选没生效，反倒把字母 'a'
-    //    当成普通字符打了进去，于是每轮数值都往后拼接：
-    //        a200a2a281a30a27.a240a2200
-    //    改用「Home 到最前面 + 连续 Delete」就不依赖任何修饰键，稳得多。
-    //    2026-12-17：LDPD1.94 的数值框带温度单位（"25.000 ℃"），单位在最后面。
-    //    「End 到行尾 + Backspace」会先撞上单位，Backspace 删不动 → 旧值清不掉。
-    //    改成「Home 到最前面 + 连续 Delete」：光标在数字开头，向后一个字一个字删。
-    "LaserSweepCaretToEnd": {
-        "recognition": "DirectHit",
-        "action": "ClickKey",
-        "key": 36, // VK_HOME，把光标移到输入框最前面（节点名是历史遗留，未改）
         "rate_limit": 0,
         "pre_delay": 0,
         "post_delay": 60,
-        "next": ["LaserSweepClearField"]
+        "next": ["LaserSweepDeleteSelection"]
     },
-    "LaserSweepClearField": {
+    "LaserSweepDeleteSelection": {
         "recognition": "DirectHit",
         "action": "ClickKey",
-        "key": 46, // VK_DELETE，向后删除
-        // 重复多少次 Delete。每次实测约 127 毫秒（框架往目标程序发消息的往返开销），
-        // 所以这个数字直接决定这一步要花几秒 —— 原来写 32 是"足够清掉 32 个字符"，
-        // 但输入框里最多也就 "25.000 ℃" 这么长，12 次足够，耗时从 4.1 秒降到约 1.5 秒。
-        // ⚠️ 如果哪天在日志里看到数值被拼接（比如 "20.525"），
-        //    说明有残留字符没清干净，把这个数字调回 32 即可。
-        "repeat": 12,
-        "repeat_delay": 20,
+        "key": 46, // VK_DELETE：把全选中的旧文本整个删掉（Backspace 8 也行）
         "rate_limit": 0,
         "pre_delay": 0,
         "post_delay": 80,
         "next": ["LaserSweepTypeParam"]
     },
-
-    // 【备选】如果你的框架版本够新、并且想改回 Ctrl+A：
-    //  agent 启动时会尽力声明「后台受管键」（见 agent/laser_sweep.py 的 _configure_controller），
-    //  声明成功后下面的三节点写法就能正常工作。需要时把 LaserSweepClickValueBox.next
-    //  改成 ["LaserSweepSelectAllDown"] 并取消整段注释即可。
-    // "LaserSweepSelectAllDown": {
-    //     "recognition": "DirectHit",
-    //     "action": "KeyDown",
-    //     "key": 17,
-    //     "auto_up": true,
-    //     "next": ["LaserSweepSelectAllPressA"]
-    // },
-    // "LaserSweepSelectAllPressA": {
-    //     "recognition": "DirectHit",
-    //     "action": "ClickKey",
-    //     "key": 65,
-    //     "next": ["LaserSweepSelectAllUp"]
-    // },
-    // "LaserSweepSelectAllUp": {
-    //     "recognition": "DirectHit",
-    //     "action": "KeyUp",
-    //     "key": 17,
-    //     "next": ["LaserSweepTypeParam"]
-    // },
 
     // ---------- ⑥ 输入本轮参数值 ----------
     "LaserSweepTypeParam": {
