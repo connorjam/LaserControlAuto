@@ -111,6 +111,8 @@ CI 会自动完成这些事：
 
 > **注意**：`.github/workflows/install.yml` 里的 `MAAFW_VERSION` / `MFAA_VERSION`
 > 两个环境变量留空表示取最新版；想锁定版本就填具体版本号。
+> 便携版 Python 里的 `maafw` 版本另由 `tools/prepare_embedded_python.py` 的
+> `MAAFW_VERSION` 锁定（5.15.0），两边要保持一致。
 
 ---
 
@@ -154,12 +156,13 @@ python tools\prepare_embedded_python.py
 ```
 
 下载 Python 官方的 embeddable 包解压到 `deps/python/`，再往里装
-`maafw` / `numpy` / `MaaAgentBinary` / `StrEnum`（约 130 MB）。
+`maafw`（固定 5.15.0）/ `numpy` / `MaaAgentBinary` / `StrEnum`（约 130 MB）。
 
 > 这一步**不需要 pip**：脚本直接从 PyPI 取预编译 wheel 解压进去，
 > 所以在 Linux 上也能给 Windows 目标装包（CI 就是这么干的）。
 >
 > 想指定 Python 版本：`python tools\prepare_embedded_python.py 3.13.7`
+> `maafw` 的版本由脚本里的 `MAAFW_VERSION = "5.15.0"` 锁定，不会跟 PyPI latest 漂移。
 
 **3. 组装**
 
@@ -257,14 +260,14 @@ Protocol version mismatch client: ["v5.12.2"] [kProtocolVersion=7]
 也就是说 `deps/` 里的 MaaFramework 版本，必须和
 `tools/prepare_embedded_python.py` 装进便携版 Python 的 `maafw` 版本一致。
 
-两者都用「最新版」时通常没问题；要锁版本就两边一起锁：
+两边都要锁成同一个版本，而且要一起改：
 
-```powershell
-# 锁定 maafw 版本：把对应 wheel 放进 deps\wheels 缓存，再重跑 prepare 脚本
-python tools\prepare_embedded_python.py 3.13.7
+- `.github/workflows/install.yml` 的 `MAAFW_VERSION: "v5.15.0"`（MaaFramework 原生库）；
+- `tools/prepare_embedded_python.py` 的 `MAAFW_VERSION = "5.15.0"`（PyPI 的 `maafw` 按这个版本取 wheel）。
 
-# 对应地把 CI 里的 MAAFW_VERSION 也设成 v5.15.0
-```
+2026-12-21 起 PyPI 的 `maafw` latest 已经是 6.0.0：不锁版本的话，重跑
+`prepare_embedded_python.py` 会装成 6.0.0，和仍锁 5.15.0 的原生库混装，
+AgentServer 握手直接失败。
 
 ---
 

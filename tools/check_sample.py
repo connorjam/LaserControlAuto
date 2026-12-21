@@ -820,8 +820,8 @@ check("LaserSweepStart 覆盖块里没有邮件字段（邮件设置只在「邮
 # 主任务挂「A软件选择」+ 三个扫描相关 option，不再出现邮件输入框。
 _scan_task = next(t for t in interface["task"] if t["name"] == "激光参数扫描")
 _scan_opts = _scan_task.get("option") or []
-check("扫描任务挂的是「A软件选择 / 扫描设置 / 读数校验 / 读数采样」",
-      _scan_opts == ["A软件选择", "扫描设置", "读数校验", "读数采样"], str(_scan_opts))
+check("扫描任务挂的是「A软件选择 / 扫描设置 / 扫描方向 / 读数校验 / 读数采样」",
+      _scan_opts == ["A软件选择", "扫描设置", "扫描方向", "读数校验", "读数采样"], str(_scan_opts))
 check("扫描任务没有「邮件设置」", "邮件设置" not in _scan_opts, str(_scan_opts))
 _scan_parent = interface["option"]["扫描设置"]
 _scan_case_options = next(
@@ -831,9 +831,12 @@ _scan_case_options = next(
 check("「扫描设置」是折叠分组（checkbox + 展开设置按钮）",
       _scan_parent.get("type") == "checkbox" and "扫描设置项" in _scan_case_options,
       str(_scan_parent.get("type")))
-check("「扫描方向」嵌在「扫描设置」里，且排在「扫描设置项」和「扫描输出项」之间（即结果文件夹名前）",
-      _scan_case_options == ["扫描设置项", "扫描方向", "扫描输出项"],
+check("「扫描方向」不在「扫描设置」折叠组里（折叠不影响方向）",
+      _scan_case_options == ["扫描设置项", "扫描输出项"] and "扫描方向" not in _scan_case_options,
       str(_scan_case_options))
+check("「扫描方向」是「扫描设置」下面的顶层独立选项（跟在它后面）",
+      _scan_opts.index("扫描方向") == _scan_opts.index("扫描设置") + 1,
+      str(_scan_opts))
 
 # ── A软件选择（2026-12-17 新增）：两套 A 软件各一套温控定位参数 ──────────────
 _a_opt = interface["option"].get("A软件选择") or {}

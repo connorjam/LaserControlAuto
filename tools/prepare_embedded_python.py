@@ -28,7 +28,7 @@ wheel 文件名里带着「适用哪个 Python / 哪个平台」的标签，脚�
 
 ## 用法
 
-    python tools/prepare_embedded_python.py             # 自动挑一个版本
+    python tools/prepare_embedded_python.py             # 自动挑 Python 版本；maafw 固定 5.15.0
     python tools/prepare_embedded_python.py 3.13.7      # 指定版本
 
 ## 产物
@@ -44,6 +44,8 @@ wheel 文件名里带着「适用哪个 Python / 哪个平台」的标签，脚�
 - 只支持 **Windows x64**（embed-amd64）。别的平台要另想办法。
 - 需要联网。
 - 只装**二进制 wheel**。万一某个依赖只有源码包，脚本会明确报错而不是静默装错。
+- `maafw` 固定装 `MAAFW_VERSION`（当前 5.15.0），必须和 `deps/` 的 MaaFramework
+  原生库版本一致；不要跟着 PyPI 的 latest 走（latest 已是 6.0.0，AgentServer 协议对不上）。
 """
 
 from __future__ import annotations
@@ -71,6 +73,13 @@ SITE_PACKAGES = TARGET_DIR / "Lib" / "site-packages"
 
 PYTHON_ORG = "https://www.python.org/ftp/python"
 PYPI_JSON = "https://pypi.org/pypi/{name}/json"
+PYPI_VERSION_JSON = "https://pypi.org/pypi/{name}/{version}/json"
+
+# 锁定 maafw 的版本：必须和 deps/ 里的 MaaFramework 原生库一致，AgentServer 的
+# 跨进程协议握手才会通过。不能跟着 PyPI 的 latest 走——2026-12-21 时 PyPI 的
+# maafw 最新版已经是 6.0.0，而本项目锁的 MaaFramework 是 v5.15.0，混装会直接
+# 报 Protocol version mismatch。
+MAAFW_VERSION = "5.15.0"
 
 # agent 直接需要的顶层依赖；其余靠 requires_dist 递归解析
 ROOT_REQUIREMENTS = ["maafw", "numpy"]
@@ -256,7 +265,11 @@ def resolve(py_short: str) -> list[dict]:
             continue
 
         try:
-            data = http_json(PYPI_JSON.format(name=name))
+            if name.lower() == "maafw":
+                # 查指定版本的 PyPI JSON：data["urls"] 才是这个版本的 wheel 列表。
+                data = http_json(PYPI_VERSION_JSON.format(name=name, version=MAAFW_VERSION))
+            else:
+                data = http_json(PYPI_JSON.format(name=name))
         except Exception as exc:  # noqa: BLE001
             raise SystemExit(f"查不到包 {name}：{exc}")
 
@@ -330,6 +343,9 @@ def verify() -> None:
     log(f"  已装 {len(dist_infos)} 个发行包：")
     for d in dist_infos:
         log(f"    {d}")
+    pinned_dist_info = f"maafw-{MAAFW_VERSION}.dist-info"
+    if pinned_dist_info not in dist_infos:
+        raise SystemExit(f"maafw 版本没锁住：期望 {pinned_dist_info}，实际看到 {dist_infos}")
     log("✅ 便携版 Python 准备好了")
 
 
@@ -344,7 +360,7 @@ def main() -> None:
     extract_embedded(version)
     enable_site_packages()
 
-    log(f"解析依赖（目标：Python {py_short} / {TARGET_PLATFORM_TAG}）")
+    log(f"解析依赖（目标：Python {py_short} / {TARGET_PLATFORM_TAG}；maafw=={MAAFW_VERSION}）")
     specs = resolve(py_short)
     install_wheels(specs)
     verify()

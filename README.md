@@ -74,8 +74,8 @@
 
 1. 控制器选「桌面端」，资源选「默认」
 2. 「A 软件选择（激光器控制软件）」里选择你用的控制软件：`Low_Noise_Drive_Debugger_V2.13`（旧版，默认）或 `LDPD1.94`（新版）。只打开你选的那一个 A 软件，两个窗口同时开会连不上控制器
-3. 在「激光参数扫描」的「扫描设置（范围、方向与输出）」里点「展开设置」，填好起始值、结束值、步长或扫描点数
-4. 选「扫描方向」
+3. 在「激光参数扫描」的「扫描设置（范围与输出）」里点「展开设置」，填好起始值、结束值、步长或扫描点数
+4. 在「扫描设置」下面的「扫描方向」下拉框里选（顶层独立选项，不受「扫描设置」展开/收起影响）
 5. 勾选「激光参数扫描」，点开始。想停下就点界面上的停止按钮
 6. 结束后会自动打开 `output` 文件夹，本次的 CSV 就在里面
 
@@ -102,7 +102,7 @@
 | 先正后反 | 先 20 → 30，再 30 → 20 | 2 份，`_正向` 和 `_反向` |
 | 先反后正 | 先 30 → 20，再 20 → 30 | 2 份，`_反向` 和 `_正向` |
 
-「扫描方向」在「扫描设置」展开后的第二段，就在「结果文件夹名」前一项。
+「扫描方向」是「扫描设置」下面的顶层独立选项（不在折叠组里），展开或收起「扫描设置」都不影响它。
 
 「反向」不是把起始值和结束值对调，而是用同一组点倒着扫。选「先正后反」或「先反后正」时，第一段跑完会自动开始第二段，组号重新从 1 开始；两份 CSV 在同一个文件夹里，文件名前半部分相同，只有末尾的 `_正向` / `_反向` 不同，方便对照。
 
@@ -219,15 +219,15 @@ CSV 用 UTF-8 BOM 编码，Excel 双击打开不会乱码：
 
 ```bash
 python tools/prepare_embedded_python.py
-python tools/install.py v1.1.9 win x86_64
+python tools/install.py v1.2.0 win x86_64
 python tools/pack_zip.py
 ```
 
-打一个 `v*` 标签推上去，GitHub Actions 会自动打包并创建 Release。只改了脚本或配置时，可以用 `python tools/pack_hotfix.py v1.1.9` 打一个小得多的热修复包。
+打一个 `v*` 标签推上去，GitHub Actions 会自动打包并创建 Release。只改了脚本或配置时，可以用 `python tools/pack_hotfix.py v1.2.0` 打一个小得多的热修复包。
 
 改完代码可以跑自检（不用连软件）：`tools/` 下的 `check_pickers.py`、`check_output.py`、`check_guard.py`、`check_sample.py`、`check_plot.py`。
 
-当前使用的工具链：MaaFramework v5.15.0、MFAAvalonia v2.16.4、Python 3.13.7。
+当前使用的工具链：MaaFramework v5.15.0、MFAAvalonia v2.16.4、Python 3.13.7；便携版 Python 的 `maafw` 也锁定 5.15.0（`tools/prepare_embedded_python.py`）。
 
 ### 目录结构
 
@@ -246,6 +246,7 @@ LaserControlAuto/
 
 | 版本 | 主要更新 |
 | --- | --- |
+| v1.2.0 | 锁定 Python `maafw` 5.15.0；修复「扫描方向」在「扫描设置」折叠时退回默认正向、只跑一段的问题：把「扫描方向」移出折叠组，改为「扫描设置」下面的顶层独立选项 |
 | v1.1.9 | 修复 LDPD1.94 温度输入框在 0.1 步进时小数位不变；输入框改为三击全选 → Delete → 键入新值 |
 | v1.1.5 | 新增「A 软件选择（激光器控制软件）」，支持 `Low_Noise_Drive_Debugger_V2.13` 与 `LDPD1.94`；支持 LDPD1.94 上下排布温控区定位 |
 | v1.1.0 | 升级 MaaFramework v5.15.0 / MFAAvalonia v2.16.4；新增扫描方向与两段扫描 |

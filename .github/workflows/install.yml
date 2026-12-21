@@ -7,6 +7,8 @@ env:
   #
   # 2026-11-03：固定到本次实测通过的版本。tag 构建必须可复现，
   # 否则同一个 tag 在不同时间打出来的包可能用不同版本的框架。
+  # 2026-12-21：Python 的 maafw 版本由 tools/prepare_embedded_python.py 的
+  # MAAFW_VERSION 锁定成 5.15.0，改这里时两边要一起改。
   MAAFW_VERSION: "v5.15.0"
   MFAA_VERSION: "v2.16.4"
 
